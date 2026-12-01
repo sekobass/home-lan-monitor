@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}エラー | 自宅LAN監視{% endblock %}
+{% block content %}
+<section class="panel narrow form-panel">
+  <h1>エラー</h1>
+  <p>{{ message }}</p>
+  <a class="button" href="{{ url_for('dashboard') }}">トップへ戻る</a>
+</section>
+{% endblock %}

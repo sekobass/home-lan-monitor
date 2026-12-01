@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}ダッシュボード | 自宅LAN監視{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <h1>ダッシュボード</h1>
+  <div class="actions">
+    <form method="post" action="{{ url_for('test_notification') }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button class="button" type="submit"{% if not status.notifications_enabled %} disabled{% endif %}>ntfyテスト通知</button>
+    </form>
+    <form method="post" action="{{ url_for('manual_scan') }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button class="button primary" type="submit"{% if status.started_at is not none or status.scan_requested %} disabled{% endif %}>手動スキャン</button>
+    </form>
+  </div>
+</div>
+<div class="metrics" aria-label="機器の集計">
+  <div class="metric"><span>登録機器</span><strong>{{ total }}</strong></div>
+  <a class="metric{% if total > approved %} attention{% endif %}" href="{{ url_for('dashboard', approval='0', _anchor='devices') }}">
+    <span>未確認</span><strong>{{ total - approved }}</strong>
+  </a>
+  <div class="metric"><span>承認済み</span><strong>{{ approved }}</strong></div>
+  <div class="metric"><span>オンライン</span><strong>{{ online }}</strong></div>
+  <div class="metric"><span>オフライン</span><strong>{{ total - online }}</strong></div>
+</div>
+<section class="panel status-panel" aria-labelledby="monitor-title">
+  <div class="section-heading">
+    <h2 id="monitor-title">監視状況</h2>
+    <span class="badge {{ 'good' if running else 'neutral' }}">{{ '稼働中' if running else '停止・応答なし' }}</span>
+  </div>
+  <dl class="status-grid">
+    <div><dt>最終スキャン（JST）</dt><dd>{{ status.last_scan|datetime }}
+      {% if status.scan_error %}<span class="sub error-text">{{ status.scan_error }}</span>{% endif %}
+    </dd></div>
+    <div><dt>次回スキャン（JST）</dt><dd>
+      {% if running and status.started_at is not none %}スキャン中
+      {% elif status.scan_requested %}手動スキャン待機中
+      {% elif running %}{{ status.next_scan|datetime }}
+      {% else %}—{% endif %}
+    </dd></div>
+    <div><dt>最終通知結果（JST）</dt><dd>
+      {% if status.last_notification is not none %}
+        <span class="{{ 'error-text' if status.notification_error else '' }}">{{ '失敗（再送待ち）' if status.notification_error else '送信成功' }}</span>
+        <span class="sub">{{ status.last_notification|datetime }}{% if status.notification_error %} · {{ status.notification_error }}{% endif %}</span>
+      {% else %}{{ '未送信' if status.notifications_enabled else '通知無効' }}{% endif %}
+    </dd></div>
+  </dl>
+</section>
+<section id="devices" aria-labelledby="devices-title">
+  <div class="section-heading">
+    <h2 id="devices-title">機器一覧 <span class="count">{{ rows|length }}件</span></h2>
+    <div class="actions">
+      <label class="refresh" hidden><input type="checkbox" data-refresh checked> 自動更新</label>
+      <a class="button" href="{{ url_for('devices_csv', q=request.args.get('q', ''), approval=request.args.get('approval', ''), online=request.args.get('online', ''), sort=request.args.get('sort', 'recent')) }}">機器CSV</a>
+    </div>
+  </div>
+  <form class="panel filters" method="get" action="{{ url_for('dashboard', _anchor='devices') }}">
+    <label>検索<input type="search" name="q" placeholder="機器名、IP、MACなど" value="{{ request.args.get('q', '') }}" maxlength="200"></label>
+    <label>承認状態
+      <select name="approval">
+        {% for value, label in [('', 'すべて'), ('0', '未確認'), ('1', '承認済み')] %}
+        <option value="{{ value }}"{% if request.args.get('approval', '') == value %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>接続状態
+      <select name="online">
+        {% for value, label in [('', 'すべて'), ('1', 'オンライン'), ('0', 'オフライン')] %}
+        <option value="{{ value }}"{% if request.args.get('online', '') == value %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>並べ替え
+      <select name="sort">
+        {% for value, label in sort_labels.items() %}
+        <option value="{{ value }}"{% if request.args.get('sort', 'recent') == value %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="actions"><button class="button primary" type="submit">適用</button><a class="button" href="{{ url_for('dashboard', _anchor='devices') }}">解除</a></div>
+  </form>
+  <div class="device-grid">
+    {% for row in rows %}
+    <article class="panel device">
+      <div class="device-heading">
+        <div class="badges">
+          <span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ '承認済み' if row.approved else '未確認' }}</span>
+          <span class="badge {{ 'good' if row.online else 'neutral' }}">{{ 'オンライン' if row.online else 'オフライン' }}</span>
+        </div>
+        <h3>{{ row.name or '名称未設定' }}</h3>
+      </div>
+      <dl class="device-details">
+        <div><dt>IPアドレス</dt><dd class="mono">{{ row.ips|ips }}</dd></div>
+        <div><dt>MACアドレス</dt><dd class="mono">{{ row.mac }}</dd></div>
+        <div><dt>メーカー</dt><dd>{{ row.vendor }}</dd></div>
+        <div><dt>設置場所</dt><dd>{{ row.location or '—' }}</dd></div>
+        <div><dt>用途</dt><dd>{{ row.purpose or '—' }}</dd></div>
+        <div><dt>初回検出（JST）</dt><dd>{{ row.first_seen|datetime }}</dd></div>
+        <div><dt>最終検出（JST）</dt><dd>{{ row.last_seen|datetime }}</dd></div>
+        {% if row.notes %}<div class="notes"><dt>備考</dt><dd>{{ row.notes }}</dd></div>{% endif %}
+      </dl>
+      <div class="device-actions actions">
+        <a class="button" href="{{ url_for('edit', mac=row.mac) }}">編集</a>
+        <form method="post" action="{{ url_for('change_approval', mac=row.mac, action='revoke' if row.approved else 'approve') }}"{% if row.approved %} data-confirm="この機器の承認を解除しますか？"{% endif %}>
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <button class="button {{ 'danger' if row.approved else 'primary' }}" type="submit">{{ '承認解除' if row.approved else '承認する' }}</button>
+        </form>
+      </div>
+    </article>
+    {% else %}
+    <p class="panel empty">{{ '条件に一致する機器がありません。' if total else '機器はまだ登録されていません。初回スキャン後に表示されます。' }}</p>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}
