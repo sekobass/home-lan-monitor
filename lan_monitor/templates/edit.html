@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}機器情報の編集 | 自宅LAN監視{% endblock %}
+{% block content %}
+<section class="panel narrow form-panel">
+  <h1>機器情報の編集</h1>
+  <p class="mono muted">{{ row.mac }}</p>
+  <form method="post" class="stack">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    {% for field, maximum in fields.items() %}
+    <label>{{ labels[field] }}
+      {% if field == 'notes' %}
+      <textarea name="{{ field }}" maxlength="{{ maximum }}" rows="4">{{ form[field] }}</textarea>
+      {% else %}
+      <input type="text" name="{{ field }}" maxlength="{{ maximum }}" value="{{ form[field] }}">
+      {% endif %}
+    </label>
+    {% endfor %}
+    <div class="actions">
+      <button class="button primary" type="submit">保存</button>
+      <a class="button" href="{{ url_for('dashboard', _anchor='devices') }}">戻る</a>
+    </div>
+  </form>
+</section>
+{% endblock %}

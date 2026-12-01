@@ -1,0 +1,345 @@
+"""SQLite persistence and atomic state transitions."""
+
+import ipaddress
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+
+from .scanner import UNKNOWN
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS devices (
+    mac TEXT PRIMARY KEY,
+    ips TEXT NOT NULL,
+    vendor TEXT NOT NULL,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    online INTEGER NOT NULL DEFAULT 1,
+    misses INTEGER NOT NULL DEFAULT 0,
+    approved INTEGER NOT NULL DEFAULT 0,
+    notify_on_return INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    purpose TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    occurred_at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    mac TEXT REFERENCES devices(mac),
+    detail TEXT NOT NULL DEFAULT '',
+    old_ips TEXT,
+    new_ips TEXT
+);
+CREATE INDEX IF NOT EXISTS events_by_kind ON events(kind, id);
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    mac TEXT REFERENCES devices(mac),
+    initial_count INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt INTEGER NOT NULL,
+    sent_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS notifications_due ON notifications(next_attempt, id)
+    WHERE sent_at IS NULL;
+CREATE TABLE IF NOT EXISTS monitor_status (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    initialized INTEGER NOT NULL DEFAULT 0,
+    heartbeat INTEGER,
+    started_at INTEGER,
+    last_scan INTEGER,
+    scan_error TEXT,
+    next_scan INTEGER,
+    scan_requested INTEGER NOT NULL DEFAULT 0,
+    notifications_enabled INTEGER NOT NULL DEFAULT 0,
+    last_notification INTEGER,
+    notification_error TEXT,
+    notification_not_before INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO monitor_status (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS login_throttle (
+    address TEXT PRIMARY KEY,
+    window_start INTEGER NOT NULL,
+    failures INTEGER NOT NULL
+);
+"""
+
+EVENT_LABELS = {
+    "new": "新規機器検出",
+    "ip_changed": "IPアドレス変更",
+    "online": "オンラインへの変更",
+    "offline": "オフラインへの変更",
+    "approve": "承認",
+    "revoke": "承認解除",
+    "notification_sent": "通知送信成功",
+    "notification_failed": "通知送信失敗",
+    "scan_error": "スキャンエラー",
+}
+
+NOTICE_LABELS = {
+    "initial": "初回登録",
+    "new": "新規機器検出",
+    "return": "承認解除後の再接続",
+    "test": "テスト通知",
+}
+
+
+def timestamp():
+    return int(time.time())
+
+
+def ip_set(ips):
+    return json.dumps(sorted(ips, key=ipaddress.IPv4Address), separators=(",", ":"))
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+
+    @contextmanager
+    def connection(self, write=False):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def initialize(self):
+        # The installer initializes before either process starts. Retry WAL setup
+        # if both services start together on an empty database outside systemd.
+        for attempt in range(6):
+            try:
+                with self.connection() as db:
+                    if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                        mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                        if mode != "wal":
+                            raise RuntimeError("SQLite WAL を有効化できません")
+                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == 5:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+
+    @staticmethod
+    def _event(db, now, kind, mac=None, detail="", old_ips=None, new_ips=None):
+        db.execute(
+            "INSERT INTO events (occurred_at, kind, mac, detail, old_ips, new_ips) VALUES (?, ?, ?, ?, ?, ?)",
+            (now, kind, mac, detail, old_ips, new_ips),
+        )
+
+    @staticmethod
+    def _enqueue(db, kind, now, mac=None, count=None):
+        db.execute(
+            "INSERT INTO notifications (kind, mac, initial_count, next_attempt) VALUES (?, ?, ?, ?)",
+            (kind, mac, count, now),
+        )
+
+    def status(self):
+        with self.connection() as db:
+            return db.execute("SELECT * FROM monitor_status WHERE id = 1").fetchone()
+
+    def dashboard(self):
+        with self.connection() as db:
+            db.execute("BEGIN")
+            status = db.execute("SELECT * FROM monitor_status WHERE id = 1").fetchone()
+            devices = db.execute("SELECT * FROM devices").fetchall()
+        return status, devices
+
+    def begin_monitor(self, now, notifications_enabled):
+        with self.connection(write=True) as db:
+            status = db.execute("SELECT started_at FROM monitor_status WHERE id = 1").fetchone()
+            if status["started_at"] is not None:
+                detail = "前回のスキャンは監視サービス停止時に中断されました"
+                self._event(db, now, "scan_error", detail=detail)
+                db.execute("UPDATE monitor_status SET last_scan = ?, scan_error = ? WHERE id = 1", (now, detail))
+            db.execute(
+                """UPDATE monitor_status SET heartbeat = ?, started_at = NULL, next_scan = ?,
+                   notifications_enabled = ? WHERE id = 1""",
+                (now, now, int(notifications_enabled)),
+            )
+
+    def stop_monitor(self):
+        with self.connection(write=True) as db:
+            db.execute("UPDATE monitor_status SET heartbeat = NULL, next_scan = NULL WHERE id = 1")
+
+    def claim_scan(self, now, interval, *, heartbeat_interval=15):
+        with self.connection(write=True) as db:
+            status = db.execute("SELECT * FROM monitor_status WHERE id = 1").fetchone()
+            if status["started_at"] is not None:
+                return False
+            if status["scan_requested"] or (status["next_scan"] is not None and status["next_scan"] <= now):
+                db.execute(
+                    """UPDATE monitor_status SET heartbeat = ?, started_at = ?, next_scan = ?,
+                       scan_requested = 0 WHERE id = 1""",
+                    (now, now, now + interval),
+                )
+                return True
+            if status["heartbeat"] is None or status["heartbeat"] <= now - heartbeat_interval:
+                db.execute("UPDATE monitor_status SET heartbeat = ? WHERE id = 1", (now,))
+            return False
+
+    def request_scan(self):
+        with self.connection(write=True) as db:
+            return db.execute(
+                "UPDATE monitor_status SET scan_requested = 1 WHERE id = 1 AND started_at IS NULL AND scan_requested = 0"
+            ).rowcount == 1
+
+    def complete_scan(self, observations, now, notify):
+        with self.connection(write=True) as db:
+            status = db.execute("SELECT initialized FROM monitor_status WHERE id = 1").fetchone()
+            initial = not status["initialized"]
+            devices = {row["mac"]: row for row in db.execute("SELECT * FROM devices")}
+            for mac, observation in observations.items():
+                ips = ip_set(observation.ips)
+                old = devices.pop(mac, None)
+                if old is None:
+                    db.execute(
+                        "INSERT INTO devices (mac, ips, vendor, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)",
+                        (mac, ips, observation.vendor, now, now),
+                    )
+                    self._event(db, now, "new", mac, "初回登録" if initial else "", new_ips=ips)
+                    if notify and not initial:
+                        self._enqueue(db, "new", now, mac)
+                    continue
+                if old["ips"] != ips:
+                    self._event(db, now, "ip_changed", mac, old_ips=old["ips"], new_ips=ips)
+                notify_on_return = old["notify_on_return"]
+                if not old["online"]:
+                    self._event(db, now, "online", mac)
+                    if notify_on_return and not old["approved"]:
+                        if notify:
+                            self._enqueue(db, "return", now, mac)
+                        notify_on_return = 0
+                vendor = old["vendor"] if observation.vendor == UNKNOWN else observation.vendor
+                db.execute(
+                    """UPDATE devices SET ips = ?, vendor = ?, last_seen = ?, online = 1,
+                       misses = 0, notify_on_return = ? WHERE mac = ?""",
+                    (ips, vendor, now, notify_on_return, mac),
+                )
+            for mac, old in devices.items():
+                if not old["online"]:
+                    continue
+                misses = old["misses"] + 1
+                db.execute("UPDATE devices SET misses = ?, online = ? WHERE mac = ?", (misses, int(misses < 3), mac))
+                if misses == 3:
+                    self._event(db, now, "offline", mac)
+            if initial and notify:
+                self._enqueue(db, "initial", now, count=len(observations))
+            db.execute(
+                """UPDATE monitor_status SET initialized = 1, heartbeat = ?, last_scan = ?,
+                   started_at = NULL, scan_error = NULL WHERE id = 1""",
+                (now, now),
+            )
+
+    def fail_scan(self, now, detail):
+        with self.connection(write=True) as db:
+            self._event(db, now, "scan_error", detail=detail)
+            db.execute(
+                """UPDATE monitor_status SET heartbeat = ?, last_scan = ?, started_at = NULL,
+                   scan_error = ? WHERE id = 1""",
+                (now, now, detail),
+            )
+
+    def device(self, mac):
+        with self.connection() as db:
+            return db.execute("SELECT * FROM devices WHERE mac = ?", (mac,)).fetchone()
+
+    def save_device(self, mac, name, location, purpose, notes):
+        with self.connection(write=True) as db:
+            return db.execute(
+                "UPDATE devices SET name = ?, location = ?, purpose = ?, notes = ? WHERE mac = ?",
+                (name, location, purpose, notes, mac),
+            ).rowcount == 1
+
+    def approval(self, mac, approved, now):
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT approved FROM devices WHERE mac = ?", (mac,)).fetchone()
+            if row is None:
+                return False
+            if bool(row["approved"]) != approved:
+                db.execute(
+                    "UPDATE devices SET approved = ?, notify_on_return = ? WHERE mac = ?",
+                    (int(approved), int(not approved), mac),
+                )
+                self._event(db, now, "approve" if approved else "revoke", mac)
+            return True
+
+    def events(self, kind="", limit=None, before=None):
+        with self.connection() as db:
+            return db.execute(
+                """SELECT * FROM events WHERE (? = '' OR kind = ?) AND (? IS NULL OR id < ?)
+                   ORDER BY id DESC LIMIT ?""",
+                (kind, kind, before, before, -1 if limit is None else limit),
+            ).fetchall()
+
+    def test_notification(self, now):
+        with self.connection(write=True) as db:
+            status = db.execute("SELECT notifications_enabled FROM monitor_status WHERE id = 1").fetchone()
+            if not status["notifications_enabled"]:
+                return "disabled"
+            pending = db.execute(
+                "SELECT 1 FROM notifications WHERE kind = 'test' AND sent_at IS NULL"
+            ).fetchone()
+            if pending:
+                return "pending"
+            self._enqueue(db, "test", now)
+            return "queued"
+
+    def due_notification(self, now):
+        with self.connection() as db:
+            return db.execute(
+                """SELECT * FROM notifications WHERE sent_at IS NULL AND next_attempt <= ?
+                   AND (SELECT notification_not_before FROM monitor_status WHERE id = 1) <= ?
+                   ORDER BY next_attempt, id LIMIT 1""",
+                (now, now),
+            ).fetchone()
+
+    def finish_notification(self, notice, now, error=None, retry_after=0):
+        attempts = notice["attempts"] + 1
+        with self.connection(write=True) as db:
+            label = NOTICE_LABELS[notice["kind"]]
+            if error:
+                delay = max(min(3600, 30 * 2 ** min(attempts - 1, 7)), retry_after)
+                db.execute(
+                    "UPDATE notifications SET attempts = ?, next_attempt = ? WHERE id = ?",
+                    (attempts, now + delay, notice["id"]),
+                )
+                self._event(db, now, "notification_failed", notice["mac"], f"{label}：{error}")
+            else:
+                db.execute(
+                    "UPDATE notifications SET attempts = ?, sent_at = ? WHERE id = ?",
+                    (attempts, now, notice["id"]),
+                )
+                self._event(db, now, "notification_sent", notice["mac"], label)
+            db.execute(
+                """UPDATE monitor_status SET last_notification = ?, notification_error = ?,
+                   notification_not_before = ? WHERE id = 1""",
+                (now, error, now + max(5, retry_after)),
+            )
+
+    def reserve_login(self, address, now):
+        """Count attempts before hashing, including concurrent requests."""
+        with self.connection(write=True) as db:
+            db.execute("DELETE FROM login_throttle WHERE window_start <= ?", (now - 300,))
+            row = db.execute("SELECT failures FROM login_throttle WHERE address = ?", (address,)).fetchone()
+            if row and row["failures"] >= 5:
+                return False
+            db.execute(
+                """INSERT INTO login_throttle (address, window_start, failures) VALUES (?, ?, 1)
+                   ON CONFLICT(address) DO UPDATE SET failures = failures + 1""",
+                (address, now),
+            )
+            return True
+
+    def clear_login_failures(self, address):
+        with self.connection(write=True) as db:
+            db.execute("DELETE FROM login_throttle WHERE address = ?", (address,))

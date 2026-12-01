@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}検出履歴 | 自宅LAN監視{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <h1>検出履歴</h1>
+  <div class="actions">
+    {% if not before %}<label class="refresh" hidden><input type="checkbox" data-refresh checked> 自動更新</label>{% endif %}
+    <a class="button" href="{{ url_for('history_csv', kind=kind) }}">履歴CSV</a>
+  </div>
+</div>
+<form class="panel filters history-filters" method="get">
+  <label>イベント
+    <select name="kind">
+      <option value="">すべて</option>
+      {% for value, label in labels.items() %}
+      <option value="{{ value }}"{% if value == kind %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button primary" type="submit">適用</button>
+</form>
+<div class="panel event-list">
+  {% for row in rows %}
+  <article class="event">
+    <time class="muted">{{ row.occurred_at|datetime }} JST</time>
+    <div>
+      <h2>{{ labels[row.kind] }}</h2>
+      {% if row.mac %}<div class="mono">{{ row.mac }}</div>{% endif %}
+    </div>
+    <div class="event-detail">
+      {% if row.detail %}<div>{{ row.detail }}</div>{% endif %}
+      {% if row.old_ips %}<div>変更前 <span class="mono">{{ row.old_ips|ips }}</span></div>{% endif %}
+      {% if row.new_ips %}<div>{{ '変更後' if row.old_ips else 'IPアドレス' }} <span class="mono">{{ row.new_ips|ips }}</span></div>{% endif %}
+    </div>
+  </article>
+  {% else %}
+  <p class="empty">該当する履歴がありません。</p>
+  {% endfor %}
+</div>
+{% if next_cursor or before %}
+<nav class="actions pagination" aria-label="履歴のページ">
+  {% if before %}<a class="button" href="{{ url_for('history', kind=kind) }}">最新の履歴</a>{% endif %}
+  {% if next_cursor %}<a class="button" href="{{ url_for('history', kind=kind, before=next_cursor) }}">以前の履歴</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

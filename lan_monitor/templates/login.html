@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}ログイン | 自宅LAN監視{% endblock %}
+{% block content %}
+<section class="panel narrow form-panel">
+  <h1>管理画面にログイン</h1>
+  <form method="post" class="stack">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>パスワード<input type="password" name="password" autocomplete="current-password" required maxlength="256"></label>
+    <button class="button primary" type="submit">ログイン</button>
+  </form>
+</section>
+{% endblock %}
