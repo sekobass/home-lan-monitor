@@ -2,7 +2,9 @@
 
 import ipaddress
 import json
+import os
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 
@@ -112,7 +114,19 @@ class Store:
         finally:
             db.close()
 
-    def initialize(self):
+    def initialize(self, shared=False):
+        if shared:
+            # SQLite normally creates databases as 0644 before applying umask.
+            # Set group write before opening SQLite so new WAL files inherit it.
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o660)
+            try:
+                mode = os.fstat(fd).st_mode
+                if not stat.S_ISREG(mode):
+                    raise ValueError("DB には通常のファイルを指定してください")
+                if stat.S_IMODE(mode) != 0o660:
+                    os.fchmod(fd, 0o660)
+            finally:
+                os.close(fd)
         # The installer initializes before either process starts. Retry WAL setup
         # if both services start together on an empty database outside systemd.
         for attempt in range(6):

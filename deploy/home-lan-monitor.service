@@ -9,6 +9,7 @@ User=home-lan-scan
 Group=home-lan-scan
 SupplementaryGroups=home-lan-data
 WorkingDirectory=/opt/home-lan-monitor/app
+# The system manager reads the root-only file before switching to User=.
 EnvironmentFile=/etc/home-lan-monitor/ntfy.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/opt/home-lan-monitor/venv/bin/python -m lan_monitor --config /etc/home-lan-monitor/config.toml monitor

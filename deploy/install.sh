@@ -16,13 +16,24 @@ if [[ $(/usr/bin/python3 -c 'import sys; print(int(sys.version_info >= (3, 11)))
     echo 'Python 3.11 以上が必要です。Raspberry Pi OS Bookworm 以降を使用してください。' >&2
     exit 1
 fi
-for unit in "${units[@]}"; do
-    if [[ $(systemctl show --property=ActiveState --value "$unit") =~ ^(active|activating|deactivating|reloading)$ ]]; then
-        echo "$unit が稼働中です。README のアップデート手順を参照してください。" >&2
+if ! command -v ss >/dev/null || [[ ! -x /usr/sbin/ip ]]; then
+    echo 'iproute2 の ss と /usr/sbin/ip が必要です。' >&2
+    exit 1
+fi
+# A fresh install has no loaded units. Treat a manager error separately.
+loaded_units=$(systemctl list-units --all --plain --no-legend --no-pager "${units[@]}")
+busy_units=$(awk '$3 != "inactive" && $3 != "failed" { print $1 }' <<< "$loaded_units")
+if [[ -n "$busy_units" ]]; then
+    echo "対象サービスが稼働中です。README のアップデート手順を参照してください。" >&2
+    exit 1
+fi
+config="$settings/config.toml"
+for file in "$config" "$settings/ntfy.env" "$settings/auth.json"; do
+    if [[ -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
+        echo "$file に通常のファイルを配置してください。" >&2
         exit 1
     fi
 done
-config="$settings/config.toml"
 if [[ ! -e "$config" ]]; then
     config="$repo/config.example.toml"
 fi
@@ -56,26 +67,41 @@ for account in home-lan-scan home-lan-web; do
     fi
 done
 
-install -d -m 0755 "$prefix/app/lan_monitor/templates" "$prefix/app/lan_monitor/static" "$settings"
+install -d -m 0755 -o root -g root "$prefix/app/lan_monitor/templates" "$prefix/app/lan_monitor/static"
+install -d -m 0750 -o root -g home-lan-data "$settings"
 install -d -m 2770 -o root -g home-lan-data "$state"
-if [[ ! -e "$settings/config.toml" ]]; then
-    install -m 0644 "$repo/config.example.toml" "$settings/config.toml"
-fi
-if [[ ! -e "$settings/ntfy.env" ]]; then
-    install -m 0600 "$repo/deploy/ntfy.env.example" "$settings/ntfy.env"
-fi
+
+configure_file() {
+    local file=$1 group=$2 mode=$3 sample=${4:-}
+    if [[ -e "$file" ]]; then
+        chmod "$mode" "$file"
+        chown "root:$group" "$file"
+    elif [[ -n "$sample" ]]; then
+        install -m "$mode" -o root -g "$group" "$sample" "$file"
+    fi
+}
+configure_file "$settings/config.toml" home-lan-data 0640 "$repo/config.example.toml"
+configure_file "$settings/ntfy.env" root 0600 "$repo/deploy/ntfy.env.example"
+configure_file "$settings/auth.json" home-lan-web 0640
 install -m 0644 "$repo"/lan_monitor/*.py "$prefix/app/lan_monitor/"
 install -m 0644 "$repo"/lan_monitor/templates/*.html "$prefix/app/lan_monitor/templates/"
 install -m 0644 "$repo"/lan_monitor/static/* "$prefix/app/lan_monitor/static/"
 /usr/bin/python3 -m venv "$prefix/venv"
 "$prefix/venv/bin/python" -m pip --disable-pip-version-check install -r "$repo/requirements.txt"
 
-# Run init-db with the same write access as the services; never create a root-owned DB.
+# Verify both service identities can read the config and write the DB.
+# Set the umask inside runuser, after PAM session setup.
 (
-    umask 0007
     cd "$prefix/app"
-    runuser -u home-lan-web -g home-lan-web -G home-lan-data -- \
-        "$prefix/venv/bin/python" -B -m lan_monitor --config "$settings/config.toml" init-db
+    init_db() {
+        local account=$1
+        shift
+        runuser -u "$account" -g "$account" -G home-lan-data -- \
+            /bin/sh -c 'umask 0007; exec "$@"' sh \
+            "$prefix/venv/bin/python" -B -m lan_monitor --config "$settings/config.toml" init-db "$@"
+    }
+    init_db home-lan-web --shared
+    init_db home-lan-scan
 )
 for unit in "${units[@]}"; do
     install -m 0644 "$repo/deploy/$unit" "/etc/systemd/system/$unit"

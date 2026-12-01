@@ -4,34 +4,33 @@ Raspberry Pi で同一 LAN の IPv4 機器を監視し、新しい MAC アドレ
 
 ## Raspberry Pi への導入
 
-対象は Raspberry Pi OS Bookworm 以降（Python 3.11 以上、systemd）を使用する `raspi-main` です。初期設定は `192.168.3.55`、監視対象は `192.168.3.0/24`、管理画面は TCP `8081` です。
+対象は Raspberry Pi OS Bookworm 以降（Python 3.11 以上、systemd、標準の `iproute2`）を使用する `raspi-main` です。初期設定は `192.168.3.55`、監視対象は `192.168.3.0/24`、管理画面は TCP `8081` です。
 
 ### 1. ポート確認とインストール
 
-Raspberry Pi 上で実行します。次の確認コマンドが何も表示しなければ、現在 TCP 8081 に待ち受けはありません。
+Raspberry Pi 上で、実装が含まれるブランチを取得します。PR #1 のマージ前は `feature/home-lan-monitor` を指定します。すでにクローン済みの場合は、作業ツリーがクリーンな状態で `git fetch origin` と `git switch feature/home-lan-monitor` を実行し、`git pull --ff-only` でブランチを更新してください。
 
 ```bash
+git clone --branch feature/home-lan-monitor https://github.com/sekobass/home-lan-monitor.git
+cd home-lan-monitor
 sudo ss -ltnp 'sport = :8081'
 ```
 
-8081 が使用中の場合は既存サービスの稼働を続けたまま、管理画面に別の空きポートを割り当ててください。初回導入前は以下のように設定ファイルを用意し、`[web]` の `port` を変更します。すでにファイルがある場合は `sudoedit` で編集できます。
+待受プロセスが表示されなければ、次のコマンドでインストールします。
 
 ```bash
-git clone https://github.com/sekobass/home-lan-monitor.git
-cd home-lan-monitor
-sudo install -d -m 0755 /etc/home-lan-monitor
-if ! sudo test -e /etc/home-lan-monitor/config.toml; then
-    sudo install -m 0644 config.example.toml /etc/home-lan-monitor/config.toml
-fi
-sudoedit /etc/home-lan-monitor/config.toml
+sudo bash deploy/install.sh
 ```
 
-ポート変更が不要な初回導入では設定ファイルの事前作成を省略できます。リポジトリを取得し、この実装を含むリビジョンからインストールしてください。
+8081 が使用中の場合は、既存サービスを稼働させたまま管理画面に別の空きポートを割り当てます。インストーラーを実行する前に、取得済みのリポジトリから設定例を配置し、`[web]` の `port` を編集してください。設定ファイルがすでにある場合は内容を維持します。任意の空きポートの例は 8181 です。
 
 ```bash
-# 上の手順で取得済みの場合は clone を省略
-git clone https://github.com/sekobass/home-lan-monitor.git
-cd home-lan-monitor
+sudo ss -ltnp 'sport = :8181'
+if ! sudo test -e /etc/home-lan-monitor/config.toml; then
+    sudo install -d -m 0750 -o root -g root /etc/home-lan-monitor
+    sudo install -m 0640 -o root -g root config.example.toml /etc/home-lan-monitor/config.toml
+fi
+sudoedit /etc/home-lan-monitor/config.toml
 sudo bash deploy/install.sh
 ```
 
@@ -43,9 +42,8 @@ sudo bash deploy/install.sh
 
 ```bash
 cd /opt/home-lan-monitor/app
-sudo ../venv/bin/python -m lan_monitor --config /etc/home-lan-monitor/config.toml set-password
-sudo chown root:home-lan-web /etc/home-lan-monitor/auth.json
-sudo chmod 0640 /etc/home-lan-monitor/auth.json
+sudo ../venv/bin/python -m lan_monitor --config /etc/home-lan-monitor/config.toml \
+    set-password --group home-lan-web
 sudoedit /etc/home-lan-monitor/ntfy.env
 ```
 
@@ -74,6 +72,102 @@ sudo systemctl restart home-lan-monitor.service home-lan-dashboard.service
 起動後は同じ LAN のブラウザで `http://192.168.3.55:8081/` を開きます。最終スキャン、初回登録台数、iPhone での一括通知を確認してください。管理画面から手動スキャンと ntfy テスト通知も確認できます。パスワードを変更する場合は手順 2 の `set-password` をもう一度実行し、管理画面サービスを再起動します。署名キーも更新されるため、ログインし直してください。
 
 管理画面は設定された LAN の IP アドレスにのみ待ち受け、設定された監視サブネット外からの要求を拒否します。**LAN 内の HTTP 通信は暗号化されません。** パスワードやセッションを保護するため、信頼できる LAN 内で利用してください。ルーターのポート開放やインターネットへの公開は行わないでください。
+
+### 4. Raspberry Pi 実機での確認
+
+以下は既定のパス、IP アドレス、ポートを使った確認例です。設定を変更した場合は対応する値に置き換えてください。検証は設定、パスワード作成、サービス起動の後に行います。
+
+```bash
+# ユニットの構文とファイルの所有者・モードを確認
+sudo systemd-analyze verify /etc/systemd/system/home-lan-{monitor,dashboard}.service
+sudo stat -c '%a %U:%G %n' /etc/home-lan-monitor{,/config.toml,/auth.json,/ntfy.env} \
+    /var/lib/home-lan-monitor{,/monitor.sqlite3}
+```
+
+| 対象 | 期待するモードと所有者 |
+| --- | --- |
+| `/etc/home-lan-monitor` | `0750 root:home-lan-data` |
+| `config.toml` | `0640 root:home-lan-data` |
+| `auth.json` | `0640 root:home-lan-web` |
+| `ntfy.env` | `0600 root:root` |
+| `/var/lib/home-lan-monitor` | `2770 root:home-lan-data` |
+| 新規作成された `monitor.sqlite3` | `0660 home-lan-web:home-lan-data` |
+
+Bookworm の systemd システムマネージャーは、サービスを fork する前に `EnvironmentFile` を読み込み、変数を監視プロセスに渡します。監視ユーザーへのファイル読み取り権限の追加は不要です。[systemd v252 の実装](https://github.com/systemd/systemd/blob/v252/src/core/execute.c#L5178-L5255)
+
+次のコマンドは、通知設定の値を表示せず、監視プロセスに設定が渡されたことを確認します。サービスが起動中で `MainPID` が 0 以外であることを確認してから実行してください。
+
+```bash
+monitor_pid=$(systemctl show -p MainPID --value home-lan-monitor.service)
+dashboard_pid=$(systemctl show -p MainPID --value home-lan-dashboard.service)
+systemctl is-active home-lan-monitor.service home-lan-dashboard.service
+systemctl is-enabled home-lan-monitor.service home-lan-dashboard.service
+ps -o pid,user:16,group:16,comm -p "$monitor_pid,$dashboard_pid"
+sudo /usr/bin/python3 - "$monitor_pid" <<'PYTHON'
+from pathlib import Path
+import sys
+
+entries = Path("/proc", sys.argv[1], "environ").read_bytes().split(b"\0")
+if not any(entry.startswith(b"NTFY_ENABLED=") for entry in entries):
+    raise SystemExit("監視サービスに NTFY_ENABLED が設定されていません")
+print("監視サービスへの EnvironmentFile の読み込み OK")
+PYTHON
+```
+
+両サービスと同じグループ構成で、設定ファイルの読み取りと SQLite の WAL モード・書き込みトランザクションの開始を確認します。DB の内容を変更せずに終了します。
+
+```bash
+(
+    set -e
+    for account in home-lan-web home-lan-scan; do
+        sudo runuser -u "$account" -g "$account" -G home-lan-data -- \
+            test -r /etc/home-lan-monitor/config.toml
+        sudo runuser -u "$account" -g "$account" -G home-lan-data -- \
+            /usr/bin/python3 - "$account" <<'PYTHON'
+from contextlib import closing
+import sqlite3
+import sys
+
+uri = "file:/var/lib/home-lan-monitor/monitor.sqlite3?mode=rw"
+with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+    if db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+        raise SystemExit("WAL モードではありません")
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("SELECT initialized FROM monitor_status").fetchone()
+    db.rollback()
+print(sys.argv[1], "DB アクセス OK")
+PYTHON
+    done
+    sudo runuser -u home-lan-web -g home-lan-web -G home-lan-data -- \
+        test -r /etc/home-lan-monitor/auth.json
+    sudo runuser -u home-lan-scan -g home-lan-scan -G home-lan-data -- \
+        test ! -r /etc/home-lan-monitor/auth.json
+    for account in home-lan-web home-lan-scan; do
+        sudo runuser -u "$account" -g "$account" -G home-lan-data -- \
+            test ! -r /etc/home-lan-monitor/ntfy.env
+    done
+)
+```
+
+ARP の権限を確認するには、まず次のコマンドでインストールしたバイナリと両プロセスの権限を確認します。監視プロセスの `CapEff`・`CapBnd`・`CapAmb` は `0000000000002000`（`CAP_NET_RAW`）、管理画面はすべてゼロ、両方の `NoNewPrivs` は `1` が期待値です。インストーラーはバイナリへの `setcap` や setuid の設定を行いません。`getcap` は既存のファイル capability が付いているか調べるための任意の確認です。
+
+```bash
+dpkg-query -W arp-scan
+stat -c '%a %U:%G %n' /usr/sbin/arp-scan
+if command -v getcap >/dev/null; then
+    getcap /usr/sbin/arp-scan
+fi
+for pid in "$monitor_pid" "$dashboard_pid"; do
+    sudo grep -E '^(Uid|Gid|Groups|CapEff|CapBnd|CapAmb|NoNewPrivs):' "/proc/$pid/status"
+done
+```
+
+`http://192.168.3.55:8081/` から手動スキャンを実行し、ログに新しい「スキャン完了」が出て、管理画面に機器が表示されることを確認します。これで監視ユニットの制限下で実際に `arp-scan` を実行できたか確認できます。あわせて管理画面からテスト通知を送り、iPhone で受信を確認してください。通常の再起動後には同じコマンドで自動起動も確認できます。
+
+```bash
+sudo ss -ltnp '( sport = :8080 or sport = :8081 )'
+sudo journalctl -b -u home-lan-monitor.service -u home-lan-dashboard.service -n 50 --no-pager
+```
 
 ## 検出と通知の動作
 
