@@ -81,13 +81,14 @@
   </form>
   <div class="device-grid">
     {% for row in rows %}
+    {% set profile = profiles.get(row.mac) %}
     <article class="panel device">
       <div class="device-heading">
         <div class="badges">
           <span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ '承認済み' if row.approved else '未確認' }}</span>
           <span class="badge {{ 'good' if row.online else 'neutral' }}">{{ 'オンライン' if row.online else 'オフライン' }}</span>
         </div>
-        <h3>{{ row.name or '名称未設定' }}</h3>
+        <h3>{{ visible_name(row, profiles) or '名称未設定' }}</h3>
       </div>
       <dl class="device-details">
         <div><dt>IPアドレス</dt><dd class="mono">{{ row.ips|ips }}</dd></div>
@@ -99,6 +100,25 @@
         <div><dt>最終検出（JST）</dt><dd>{{ row.last_seen|datetime }}</dd></div>
         {% if row.notes %}<div class="notes"><dt>備考</dt><dd>{{ row.notes }}</dd></div>{% endif %}
       </dl>
+      <details class="device-discovery">
+        <summary>mDNS・Bonjour情報</summary>
+        {% if profile %}
+        <dl class="device-details">
+          <div><dt>自動識別名</dt><dd>{{ profile.name }}</dd></div>
+          <div><dt>ホスト名</dt><dd>{{ profile.hostnames|join(", ") }}</dd></div>
+          <div><dt>推定メーカー</dt><dd>{{ profile.maker }}</dd></div>
+          <div><dt>推定型式</dt><dd>{{ profile.model }}</dd></div>
+          <div><dt>機器種別</dt><dd>{{ profile.kind }}</dd></div>
+          <div><dt>識別確度</dt><dd>{{ profile.confidence }}</dd></div>
+          <div><dt>取得時IP</dt><dd class="mono">{{ profile.addresses|join(", ") }}</dd></div>
+          <div><dt>最終取得（JST）</dt><dd>{{ profile.observed_at|datetime }}</dd></div>
+          <div class="notes"><dt>検出サービス</dt><dd class="mono">{{ profile.services|join(", ") or "不明" }}</dd></div>
+          <div class="notes"><dt>識別根拠</dt><dd>{{ profile.evidence|join("、") }}</dd></div>
+        </dl>
+        {% else %}
+        <p class="muted">mDNS 情報は未取得です。</p>
+        {% endif %}
+      </details>
       <div class="device-actions actions">
         <a class="button" href="{{ url_for('edit', mac=row.mac) }}">編集</a>
         <form method="post" action="{{ url_for('change_approval', mac=row.mac, action='revoke' if row.approved else 'approve') }}"{% if row.approved %} data-confirm="この機器の承認を解除しますか？"{% endif %}>

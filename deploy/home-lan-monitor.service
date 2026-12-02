@@ -1,6 +1,6 @@
 [Unit]
 Description=Home LAN scan and notification worker
-After=network-online.target
+After=network-online.target avahi-daemon.service
 Wants=network-online.target
 
 [Service]

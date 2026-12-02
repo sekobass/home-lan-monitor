@@ -30,7 +30,8 @@ if (refresh) {
   });
   window.setInterval(() => {
     if (refresh.checked && !document.hidden && !formChanged &&
-        !document.activeElement.closest("input, select, textarea, button, a")) {
+        !document.activeElement.closest("input, select, textarea, button, a") &&
+        !document.querySelector(".device-discovery[open]")) {
       window.location.reload();
     }
   }, 30000);

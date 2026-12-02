@@ -10,6 +10,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .mdns import DiscoveryError, discover
 from .scanner import ScanError, scan
 from .store import Store, timestamp
 
@@ -84,9 +85,11 @@ class Monitor:
         self.sender = sender
         self.clock = clock
         self.store = Store(config.database)
+        self.mdns_error = None
 
     def tick(self):
         scanned = self.store.claim_scan(self.clock(), self.config.interval)
+        mdns_scan = None
         if scanned:
             try:
                 observations = self.scanner(self.config)
@@ -94,8 +97,11 @@ class Monitor:
                 self.store.fail_scan(self.clock(), str(exc))
                 LOGGER.warning("スキャン失敗: %s", exc)
             else:
-                self.store.complete_scan(observations, self.clock(), self.notifications.enabled)
+                candidates = self.store.complete_scan(observations, self.clock(), self.notifications.enabled)
                 LOGGER.info("スキャン完了: %d 台", len(observations))
+                if self.config.mdns_enabled:
+                    mdns_scan = (observations, *candidates)
+        notice = None
         if self.notifications.enabled:
             notice = self.store.due_notification(self.clock())
             if notice is not None:
@@ -103,8 +109,21 @@ class Monitor:
                 self.store.finish_notification(notice, self.clock(), error, retry_after)
                 if error:
                     LOGGER.warning("ntfy 送信失敗: %s", error)
-                return True
-        return scanned
+        if mdns_scan is not None:
+            self.refresh_mdns(*mdns_scan)
+        return scanned or notice is not None
+
+    def refresh_mdns(self, observations, owners, ignored, new_macs):
+        try:
+            profiles = discover(self.config, observations, owners, ignored, new_macs, self.clock())
+        except DiscoveryError as exc:
+            if str(exc) != self.mdns_error:
+                self.mdns_error = str(exc)
+                LOGGER.warning("mDNS 取得をスキップ: %s", exc)
+            return
+        self.mdns_error = None
+        if profiles:
+            self.store.save_mdns_profiles(profiles, self.clock())
 
     def run(self):
         stop = threading.Event()

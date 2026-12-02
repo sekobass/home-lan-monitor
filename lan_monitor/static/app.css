@@ -163,6 +163,9 @@ textarea { resize: vertical; }
 .badge.neutral { background: #ebeff5; color: #4b5c72; }
 .device-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem .65rem; }
 .device-details .notes { grid-column: 1 / -1; white-space: pre-wrap; }
+.device-discovery { border-top: 1px solid var(--line); }
+.device-discovery summary { cursor: pointer; padding: .65rem 0; color: var(--accent-dark); font-size: .9rem; font-weight: 650; }
+.device-discovery > :nth-child(2) { padding-bottom: .6rem; }
 .device-actions { border-top: 1px solid var(--line); padding-top: .75rem; margin-top: auto; justify-content: flex-end; }
 .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .86rem; overflow-wrap: anywhere; }
 .muted, .empty { color: var(--muted); }

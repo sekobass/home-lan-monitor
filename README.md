@@ -1,6 +1,6 @@
 # 自宅LAN監視（home-lan-monitor）
 
-Raspberry Pi で同一 LAN の IPv4 機器を監視し、新しい MAC アドレスを検出すると ntfy 経由で iPhone に通知します。日本語の管理画面では機器の承認・承認解除、名前や設置場所などの編集、検出履歴の閲覧、CSV 出力ができます。承認は資産管理のための記録です。ネットワークへの接続を許可・遮断する機能はありません。
+Raspberry Pi で同一 LAN の IPv4 機器を監視し、新しい MAC アドレスを検出すると ntfy 経由で iPhone に通知します。日本語の管理画面では mDNS・Bonjour による自動識別情報の閲覧、機器の承認・承認解除、名前や設置場所などの編集、検出履歴の閲覧、CSV 出力ができます。承認は資産管理のための記録です。ネットワークへの接続を許可・遮断する機能はありません。
 
 ## Raspberry Pi への導入
 
@@ -8,10 +8,10 @@ Raspberry Pi で同一 LAN の IPv4 機器を監視し、新しい MAC アドレ
 
 ### 1. ポート確認とインストール
 
-Raspberry Pi 上で、実装が含まれるブランチを取得します。PR #1 のマージ前は `feature/home-lan-monitor` を指定します。すでにクローン済みの場合は、作業ツリーがクリーンな状態で `git fetch origin` と `git switch feature/home-lan-monitor` を実行し、`git pull --ff-only` でブランチを更新してください。
+Raspberry Pi 上で、実装が含まれる `main` ブランチを取得します。すでにクローン済みの場合は「アップデートとアンインストール」を参照してください。
 
 ```bash
-git clone --branch feature/home-lan-monitor https://github.com/sekobass/home-lan-monitor.git
+git clone --branch main https://github.com/sekobass/home-lan-monitor.git
 cd home-lan-monitor
 sudo ss -ltnp 'sport = :8081'
 ```
@@ -177,6 +177,33 @@ sudo journalctl -b -u home-lan-monitor.service -u home-lan-dashboard.service -n 
 - 手動スキャン要求は SQLite に保存され、定期スキャンと同じ監視プロセスで実行されます。すでに待機中・実行中のスキャンと重複しません。管理画面は約 30 秒ごとに自動更新し、絞り込みフォームの編集中やタブが非表示の場合は更新を保留します。
 - ntfy には IP、MAC、機器名を送信しません。HTTPS の証明書を検証し、設定したサーバーからのリダイレクトは追いません。送信失敗時は最短 30 秒から最大 1 時間の指数バックオフで再送します。サーバーが秒数の `Retry-After` を返した場合はその値も考慮します。既存の送信待ちは通知を無効にしている間は保持します。端末への配信成否とは別に、管理画面には ntfy サーバーへの送信結果を表示します。通信タイムアウトや送信後のプロセス停止では、サーバー側で受理済みの通知を再送する可能性があります。
 
+## mDNS・Bonjour による自動識別
+
+正常な ARP スキャンごとに、Avahi を使ってローカルの公開サービスを一括取得します。サービスが見つからない IPv4 アドレスの一部は逆引きし、新規機器を優先します。通常は 300 秒ごとに更新し、管理画面から手動スキャンを実行した場合も取得します。
+
+- 機器カードの「mDNS・Bonjour情報」を開くと、ホスト名、DNS-SD サービスタイプ、推定した機器名・メーカー・型式・機器種別、取得時 IP、取得日時、識別根拠と確度を確認できます。手動登録名がある機器はカードの見出しにその名前を表示します。
+- サービスから分かるのは対応機能です。メーカーや型式の推定には製品系列が分かるホスト名やサービス名、許可した TXT 製品識別子、MAC メーカー情報を使います。推定根拠が不足する項目は「不明」と表示します。確度は取得できた根拠の目安です。
+- 同じ MAC の情報は、一つの機器カードに集約します。サービスの照合には、その回の ARP で確認した IPv4 とインターフェースを使います。IPv6 のみで取得した情報は、ARP の MAC に安全に対応づけられる IPv4 が得られない限り採用しません。プライベート MAC が変わると別の機器として扱います。
+- 同じ IPv4 が別の MAC に移った場合は 300 秒間照合を保留し、その IP で過去に別の MAC に結びついたホスト名を除外します。自動識別結果は MAC ごとに保持します。取得できない回は、前回の結果と取得日時をそのまま表示します。
+- TXT の原文は保存せず、許可した項目と製品識別子から推定結果を作ります。ホスト名やサービスは LAN 上の機器が自己申告する情報なので、本人性の確認には使えません。自動識別で承認状態や手動登録情報が変わることはありません。
+
+インストーラーは未導入の場合に `avahi-utils` と `avahi-daemon` の導入を試みます。Avahi が利用できない場合や mDNS がタイムアウトした場合も ARP 監視と通知は継続します。既存の設定ファイルでは mDNS が自動的に有効になります。変更する場合は `config.toml` の既存の `[monitor]` に追記し、監視サービスを再起動します。取得全体の既定タイムアウトは 8 秒です。
+
+```toml
+mdns_enabled = true
+mdns_timeout_seconds = 8
+```
+
+Raspberry Pi 実機では、次のコマンドで Avahi の稼働と解決結果を確認できます。サービス一覧の例は TXT 列を除いて表示します。
+
+```bash
+systemctl is-active avahi-daemon.service home-lan-monitor.service
+avahi-browse -aprtk -d local | cut -d ';' -f1-9
+sudo journalctl -u home-lan-monitor.service -n 50 --no-pager
+```
+
+同じ LAN のブラウザで管理画面を開き、手動スキャン後に機器カードの「mDNS・Bonjour情報」を確認します。Wi-Fi のクライアント分離、端末の省電力、そもそも機器が情報を公開しない場合は、表示できる情報が限られます。
+
 ## バックアップと復元
 
 データには機器情報、承認、検出履歴、通知キューが含まれます。稼働中の SQLite を単純にファイルコピーすると WAL に残った変更が抜けることがあるため、SQLite のバックアップ API を使います。次の例は実行のたびに日時の付いた DB バックアップを作ります。
@@ -230,14 +257,16 @@ sudo systemctl start home-lan-monitor.service home-lan-dashboard.service
 
 ## アップデートとアンインストール
 
-アップデート前には DB をバックアップしてください。インストーラーの再実行で `config.toml`、`auth.json`、`ntfy.env` と DB は維持されます。置き換え中に処理が走らないよう、本プロジェクトのサービス 2 つを停止してから実行します。
+アップデート前に「バックアップと復元」の手順で DB をバックアップしてください。インストーラーは既存の DB に自動識別用のテーブルを追加します。`config.toml`、`auth.json`、`ntfy.env`、登録済み機器、承認状態、履歴は維持されます。作業ツリーがクリーンな状態で実装を含む `main` を取得し、本プロジェクトのサービス 2 つを停止してからインストールします。
 
 ```bash
 cd ~/home-lan-monitor
-git pull --ff-only
-sudo systemctl stop home-lan-monitor.service home-lan-dashboard.service
-sudo bash deploy/install.sh
-sudo systemctl start home-lan-monitor.service home-lan-dashboard.service
+git fetch origin
+git switch main
+git pull --ff-only origin main
+sudo systemctl stop home-lan-monitor.service home-lan-dashboard.service &&
+    sudo bash deploy/install.sh &&
+    sudo systemctl start home-lan-monitor.service home-lan-dashboard.service
 ```
 
 アンインストール時は本プロジェクトのサービス定義とアプリを削除します。データと設定は将来の再導入に利用できます。
