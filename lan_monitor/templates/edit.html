@@ -4,6 +4,9 @@
 <section class="panel narrow form-panel">
   <h1>機器情報の編集</h1>
   <p class="mono muted">{{ row.mac }}</p>
+  <dl class="device-details">
+    <div><dt>自動識別名称</dt><dd>{{ profile.name if profile else '不明' }}</dd></div>
+  </dl>
   <form method="post" class="stack">
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
     {% for field, maximum in fields.items() %}

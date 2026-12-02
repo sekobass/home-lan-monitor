@@ -93,7 +93,10 @@
       <dl class="device-details">
         <div><dt>IPアドレス</dt><dd class="mono">{{ row.ips|ips }}</dd></div>
         <div><dt>MACアドレス</dt><dd class="mono">{{ row.mac }}</dd></div>
-        <div><dt>メーカー</dt><dd>{{ row.vendor }}</dd></div>
+        <div><dt>メーカー</dt><dd>{{ profile.maker if profile and profile.maker != '不明' else row.vendor }}</dd></div>
+        <div><dt>推定型式</dt><dd>{{ profile.model if profile else '不明' }}</dd></div>
+        <div><dt>機器種別</dt><dd>{{ profile.kind if profile else '不明' }}</dd></div>
+        <div><dt>自動識別の確度</dt><dd>{{ profile.confidence if profile else '不明' }}</dd></div>
         <div><dt>設置場所</dt><dd>{{ row.location or '—' }}</dd></div>
         <div><dt>用途</dt><dd>{{ row.purpose or '—' }}</dd></div>
         <div><dt>初回検出（JST）</dt><dd>{{ row.first_seen|datetime }}</dd></div>
@@ -104,16 +107,23 @@
         <summary>mDNS・Bonjour情報</summary>
         {% if profile %}
         <dl class="device-details">
-          <div><dt>自動識別名</dt><dd>{{ profile.name }}</dd></div>
           <div><dt>ホスト名</dt><dd>{{ profile.hostnames|join(", ") }}</dd></div>
-          <div><dt>推定メーカー</dt><dd>{{ profile.maker }}</dd></div>
-          <div><dt>推定型式</dt><dd>{{ profile.model }}</dd></div>
-          <div><dt>機器種別</dt><dd>{{ profile.kind }}</dd></div>
-          <div><dt>識別確度</dt><dd>{{ profile.confidence }}</dd></div>
+          {% if profile.maker != '不明' and row.vendor != '不明' and profile.maker != row.vendor %}
+          <div><dt>MAC メーカー情報</dt><dd>{{ row.vendor }}</dd></div>
+          {% endif %}
           <div><dt>取得時IP</dt><dd class="mono">{{ profile.addresses|join(", ") }}</dd></div>
           <div><dt>最終取得（JST）</dt><dd>{{ profile.observed_at|datetime }}</dd></div>
           <div class="notes"><dt>検出サービス</dt><dd class="mono">{{ profile.services|join(", ") or "不明" }}</dd></div>
           <div class="notes"><dt>識別根拠</dt><dd>{{ profile.evidence|join("、") }}</dd></div>
+          {% if profile.latest_evidence and profile.latest_evidence != profile.evidence %}
+          <div class="notes"><dt>今回の取得根拠</dt><dd>{{ profile.latest_evidence|join("、") }}</dd></div>
+          {% endif %}
+          {% for field, label in mdns_field_labels.items() %}
+          {% set source = profile.get('field_sources', {}).get(field) %}
+          {% if source and source.at < profile.observed_at %}
+          <div><dt>保持中の{{ label }}（JST）</dt><dd>{{ source.at|datetime }}</dd></div>
+          {% endif %}
+          {% endfor %}
         </dl>
         {% else %}
         <p class="muted">mDNS 情報は未取得です。</p>

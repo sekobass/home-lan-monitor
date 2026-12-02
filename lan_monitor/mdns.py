@@ -6,9 +6,10 @@ import re
 import select
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from .config import INTERFACE
+from .products import Hint, manufacturer, product_hints, specific_names
 from .scanner import UNKNOWN
 
 BROWSE = ("/usr/bin/avahi-browse", "-aprtk", "-d", "local")
@@ -19,7 +20,7 @@ HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+local", re.I 
 SERVICE_TYPE = re.compile(r"_[a-z0-9][a-z0-9-]{0,61}\._(?:tcp|udp)", re.I | re.ASCII)
 ESCAPE = re.compile(rb"\\([0-9]{3}|[\\.\"])")
 TXT_ENTRY = re.compile(r'\s*"((?:[^"\\]|\\.)*)"')
-PRODUCT_KEYS = {"am", "md", "model", "modelid", "modelname", "manufacturer", "vendor"}
+PRODUCT_KEYS = {"am", "md", "model", "modelid", "modelname", "product", "productname", "manufacturer", "vendor"}
 FEATURES = {
     "_companion-link._tcp": "Apple連携",
     "_googlecast._tcp": "Google Cast",
@@ -28,6 +29,7 @@ FEATURES = {
     "_amzn-alexa._tcp": "Amazon関連サービス",
     "_spotify-connect._tcp": "Spotify Connect",
     "_matter._tcp": "Matter",
+    "_matterd._udp": "Matter",
     "_smb._tcp": "ファイル共有",
     "_occam._udp": "Occam",
 }
@@ -38,29 +40,10 @@ SERVICE_KINDS = (
     ("_spotify-connect._tcp", "Spotify Connect対応機器"),
     ("_smb._tcp", "ファイル共有対応機器"),
 )
-SONY_MODEL = re.compile(r"\b(?:KJ|KD|XR|XBR|KDL|KE)-\d{2}[A-Z][A-Z0-9]{2,8}\b", re.I | re.ASCII)
-APPLE_MODEL = re.compile(r"\b(iPad|iPhone)(\d{1,2},\d{1,2})\b", re.I | re.ASCII)
-PI_MODEL = re.compile(r"\bRaspberry[ -]?Pi[ -]([1-5])[ -]Model[ -](A\+?|B\+?)(?![\w+])", re.I | re.ASCII)
-FIRE_MODEL = re.compile(r"\bAFT[A-Z0-9]{1,6}\b", re.ASCII)
-SAFE_TXT_PRODUCT = re.compile(
-    r"(?:iPad|iPhone)(?:\d{1,2},\d{1,2})?"
-    r"|(?:(?:SONY )?BRAVIA )?(?:KJ|KD|XR|XBR|KDL|KE)-\d{2}[A-Z][A-Z0-9]{2,8}"
-    r"|(?:SONY )?BRAVIA|(?:Amazon )?Fire TV(?: Stick(?: 4K(?: Max)?| Lite)?)?"
-    r"|AFT[A-Z0-9]{1,6}|Raspberry Pi(?: [1-5] Model [AB]\+?)?|ReadyNAS",
-    re.I | re.ASCII,
-)
 
 
 class DiscoveryError(Exception):
     """Avahi failed. Errors never contain its output or raw TXT data."""
-
-
-@dataclass(frozen=True)
-class Hint:
-    maker: str
-    name: str = ""
-    model: str = ""
-    kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,7 +52,8 @@ class Service:
     ip: str
     host: str
     service: str
-    name_hint: Hint | None
+    name_hints: tuple[Hint, ...]
+    explicit_name: bool
     txt_hints: tuple[Hint, ...]
 
 
@@ -132,66 +116,24 @@ def _hostname(value):
     return ""
 
 
-def _product(text):
-    # Return only vocabulary and bounded vendor-specific product identifiers.
-    # Raw instance names and arbitrary TXT values can contain personal data.
-    value = text.casefold()
-    apple = APPLE_MODEL.search(text)
-    apple_name = re.search(r"(?<![a-z0-9])(ipad|iphone)(?:pro|air|mini)?(?![a-z])", value)
-    if apple or apple_name:
-        ipad = (apple or apple_name)[1].casefold() == "ipad"
-        name, kind = ("iPad", "タブレット") if ipad else ("iPhone", "スマートフォン")
-        return Hint("Apple", name, name + apple[2] if apple else "", kind)
-    sony = SONY_MODEL.search(text)
-    if sony or re.search(r"\b(?:sony[ -]?)?bravia\b", value):
-        return Hint("Sony", "SONY BRAVIA", sony[0].upper() if sony else "", "テレビ")
-    stick = re.search(r"\bfire[ -]?tv[ -]?stick(?:[ -](4k[ -]max|4k|lite))?\b", value)
-    if stick:
-        variants = {"4k max": "4K Max", "4k": "4K", "lite": "Lite"}
-        variant = variants.get((stick[1] or "").replace("-", " "))
-        model = f"Fire TV Stick {variant}" if variant else ""
-        return Hint("Amazon", "Fire TV Stick", model, "ストリーミング端末")
-    fire = FIRE_MODEL.search(text)
-    if fire or re.search(r"\bfire[ -]?tv\b", value):
-        return Hint("Amazon", "Fire TV", fire[0] if fire else "", "ストリーミング端末")
-    if re.search(r"\bamazon[ -]fire\b", value):
-        return Hint("Amazon", "Amazon Fire")
-    pi = PI_MODEL.search(text)
-    if pi or re.search(r"(?<![a-z0-9])(?:raspberry[ -]?pi|raspi)(?![a-z])", value):
-        model = f"Raspberry Pi {pi[1]} Model {pi[2].upper()}" if pi else ""
-        return Hint("Raspberry Pi", "Raspberry Pi", model, "シングルボードコンピューター")
-    if re.search(r"\bready[ -]?nas\b", value):
-        return Hint("NETGEAR", "ReadyNAS", "", "NAS")
-    return None
-
-
-def _manufacturer(text):
-    return {
-        "apple": "Apple", "apple inc": "Apple", "apple inc.": "Apple",
-        "sony": "Sony", "sony corporation": "Sony", "sony group corporation": "Sony",
-        "amazon": "Amazon", "amazon technologies inc.": "Amazon",
-        "raspberry pi": "Raspberry Pi", "raspberry pi trading ltd": "Raspberry Pi",
-        "raspberry pi foundation": "Raspberry Pi", "raspberry pi ltd": "Raspberry Pi",
-        "netgear": "NETGEAR", "netgear inc.": "NETGEAR",
-    }.get(text.strip().casefold().replace(",", ""))
-
-
-def _txt_hints(text):
+def _txt_hints(text, service):
     result = set()
+    amazon = service.startswith("_amzn-")
     offset = 0
     while match := TXT_ENTRY.match(text, offset):
         offset = match.end()
         key, separator, value = match[1].partition("=")
         key = key.lower()
-        if separator and key in PRODUCT_KEYS and len(value) <= 160:
-            value = _avahi_text(value).strip()
-            if key in {"manufacturer", "vendor"}:
-                maker = _manufacturer(value)
-                if maker:
-                    result.add(Hint(maker))
-            elif SAFE_TXT_PRODUCT.fullmatch(value):
-                hint = _product(value)
-                if hint:
+        if not separator or len(value) > 640 or (key not in PRODUCT_KEYS and not (amazon and key == "n")):
+            continue
+        value = _avahi_text(value).strip()
+        if key in {"manufacturer", "vendor"}:
+            maker = manufacturer(value)
+            if maker:
+                result.add(Hint(maker))
+        else:
+            for hint in product_hints(value, exact=True, amazon_context=amazon):
+                if key != "n" or hint.maker == "Amazon":
                     result.add(hint)
     return tuple(sorted(result, key=lambda hint: (hint.maker, hint.name, hint.model)))
 
@@ -215,52 +157,75 @@ def parse_browse(output):
             ip = str(ipaddress.IPv4Address(ip))
         except ValueError:
             continue
-        yield Service(interface, ip, host, service, _product(_avahi_text(instance)), _txt_hints(txt))
+        label = _avahi_text(instance)
+        amazon = service.startswith("_amzn-")
+        exact = product_hints(label, exact=True, amazon_context=amazon)
+        names = exact or product_hints(label, amazon_context=amazon)
+        yield Service(interface, ip, host, service, names, bool(exact), _txt_hints(txt, service))
 
 
 def _profile(records, addresses, mac, vendor):
     services = tuple(sorted({record.service for record in records}))
     hostnames = tuple(sorted({host for hosts in addresses.values() for host in hosts}))
+    amazon = any(service.startswith("_amzn-") for service in services)
     candidates = [
-        ("ホスト名", hint) for host in hostnames if (hint := _product(host.removesuffix(".local")))
+        ("ホスト名", hint, 1) for host in hostnames
+        for hint in product_hints(host.removesuffix(".local"), amazon_context=amazon)
     ]
-    candidates.extend(("サービス名", record.name_hint) for record in records if record.name_hint)
-    candidates.extend(("TXTの製品情報", hint) for record in records for hint in record.txt_hints)
-    # Ignore OUI hints on locally administered addresses such as private Wi-Fi MACs.
-    maker = _manufacturer(vendor) if not int(mac[:2], 16) & 2 else None
-    if maker:
-        candidates.append(("MACメーカー情報", Hint(maker)))
-    makers = {hint.maker for _, hint in candidates}
-    feature_evidence = [f"公開サービス {FEATURES[service]}" for service in services if service in FEATURES]
+    for record in records:
+        candidates.extend(("サービス名", hint, 3 if record.explicit_name else 1) for hint in record.name_hints)
+        candidates.extend(("TXTの製品情報", hint, 3 if hint.name else 1) for hint in record.txt_hints)
+    # Locally administered addresses (including private Wi-Fi MACs) have no reliable OUI.
+    oui = manufacturer(vendor) if not int(mac[:2], 16) & 2 else None
+    if oui:
+        candidates.append(("MACメーカー情報", Hint(oui), 1))
+    features = sorted({FEATURES[service] for service in services if service in FEATURES})
+    feature_evidence = [f"公開サービス {feature}" for feature in features]
     kind = next((label for service, label in SERVICE_KINDS if service in services), UNKNOWN)
+    named = [candidate for candidate in candidates if candidate[1].name]
+    product_rank = max((rank for _, _, rank in named), default=0)
+    strongest = [hint for _, hint, rank in named if rank == product_rank]
+    names = specific_names({hint.name for hint in strongest})
+    name = next(iter(names)) if len(names) == 1 else UNKNOWN
+    makers = {hint.maker for hint in strongest} or {hint.maker for _, hint, _ in candidates}
+    maker = next(iter(makers)) if len(makers) == 1 else UNKNOWN
+    model = UNKNOWN
     evidence = []
-    name, model, maker = UNKNOWN, UNKNOWN, UNKNOWN
-    confidence = "低" if feature_evidence else "不明"
-    if len(makers) == 1:
-        maker = makers.pop()
-        hints = {hint for _, hint in candidates}
-        # Prefer a specific series, but leave conflicting models unidentified.
-        models = {hint.model for hint in hints if hint.model}
+    if name != UNKNOWN:
+        selected = [(hint, rank) for _, hint, rank in named if hint.name == name]
+        kind = selected[0][0].kind or kind
+        model_rank = max((rank for hint, rank in selected if hint.model), default=0)
+        models = {hint.model for hint, rank in selected if rank == model_rank and hint.model}
         if len(models) == 1:
             model = models.pop()
-        names = {(bool(hint.kind), len(hint.name), hint.name) for hint in hints if hint.name}
-        if names:
-            name = max(names)[2]
-        kinds = {hint.kind for hint in hints if hint.kind}
-        if len(kinds) == 1:
-            kind = kinds.pop()
-        sources = {source for source, _ in candidates}
-        evidence.extend(f"{source}から{maker}を推定" for source in sorted(sources))
-        corroborated = (
-            (maker == "Apple" and "_companion-link._tcp" in services)
-            or (maker == "Amazon" and any(service.startswith("_amzn-") for service in services))
-            or (maker == "Sony" and "_androidtvremote2._tcp" in services)
-            or (maker == "NETGEAR" and "_smb._tcp" in services)
-        )
-        independent = len(sources) + int(corroborated)
-        confidence = "高" if model != UNKNOWN and independent > 1 else "中" if independent > 1 or model != UNKNOWN else "低"
-    elif makers:
+        elif models:
+            evidence.append("型式の識別根拠が一致しません")
+    if len(names) > 1:
+        kind = UNKNOWN
+        evidence.append("機器名の識別根拠が一致しません")
+    if len(makers) > 1:
         evidence.append("メーカーの識別根拠が一致しません")
+    sources = {
+        source for source, hint, _ in candidates
+        if hint.maker == maker and hint.name in {"", name}
+    }
+    if maker != UNKNOWN and not sources:
+        sources = {source for source, hint, _ in candidates if hint.maker == maker}
+    evidence.extend(f"{source}から{maker}を推定" for source in sorted(sources))
+    corroborated = (
+        (maker == "Apple" and "_companion-link._tcp" in services)
+        or (maker == "Amazon" and amazon)
+        or (maker == "Sony" and "_androidtvremote2._tcp" in services)
+        or (maker == "NETGEAR" and "_smb._tcp" in services)
+    )
+    if name != UNKNOWN and product_rank == 3:
+        confidence = "高"
+    elif maker != UNKNOWN and len(names) <= 1 and len(sources) + int(corroborated) > 1:
+        confidence = "中"
+    elif maker != UNKNOWN or feature_evidence:
+        confidence = "低"
+    else:
+        confidence = UNKNOWN
     if not evidence and not feature_evidence:
         evidence.append("製品を特定できる情報なし")
     return Profile(addresses, hostnames, services, name, maker, model, kind, confidence, tuple(evidence + feature_evidence))
