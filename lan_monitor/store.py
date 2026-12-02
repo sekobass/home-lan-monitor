@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 
+from .products import specific_names
 from .scanner import UNKNOWN
 
 SCHEMA = """
@@ -86,6 +87,8 @@ CREATE TABLE IF NOT EXISTS mdns_ipv4_owners (
 
 # Wait beyond the usual 120-second mDNS address-record TTL after IP reuse.
 MDNS_REASSIGN_DELAY = 300
+CONFIDENCE_RANK = {UNKNOWN: 0, "低": 1, "中": 2, "高": 3}
+IDENTITY_FIELDS = ("name", "maker", "model", "kind")
 
 EVENT_LABELS = {
     "new": "新規機器検出",
@@ -113,6 +116,59 @@ def timestamp():
 
 def ip_set(ips):
     return json.dumps(sorted(ips, key=ipaddress.IPv4Address), separators=(",", ":"))
+
+
+def merge_mdns_profile(profile, now, prior=None):
+    """Keep confirmed fields independently of the latest network observation."""
+    current = asdict(profile)
+    old = json.loads(prior["data"]) if prior else {}
+    old_time = prior["observed_at"] if prior else 0
+    new_source = {"at": now, "confidence": profile.confidence, "evidence": profile.evidence}
+    old_source = {"at": old_time, "confidence": old.get("confidence", UNKNOWN), "evidence": old.get("evidence", ())}
+    old_sources = old.get("field_sources", {})
+    old_name = old.get("name", UNKNOWN)
+    old_maker = old.get("maker", UNKNOWN)
+    name_conflict = (
+        UNKNOWN not in {old_name, profile.name} and len(specific_names({old_name, profile.name})) > 1
+    )
+    maker_conflict = UNKNOWN not in {old_maker, profile.maker} and old_maker != profile.maker
+    conflict = name_conflict or maker_conflict
+    deciding_field = "name" if old_name != UNKNOWN else "maker"
+    deciding_source = old_sources.get(deciding_field, old_source)
+    # A change of identity requires an equally strong or stronger, explicit
+    # competing identification. Do not mix the models of two product lines.
+    replace_identity = (
+        conflict and (profile.name != UNKNOWN or old_name == UNKNOWN)
+        and CONFIDENCE_RANK[profile.confidence] >= CONFIDENCE_RANK.get(deciding_source["confidence"], 0)
+    )
+    sources = {}
+    for field in IDENTITY_FIELDS:
+        previous = old.get(field, UNKNOWN)
+        source = old_sources.get(field, old_source)
+        valid = current[field] not in {"", UNKNOWN}
+        stronger = CONFIDENCE_RANK[profile.confidence] >= CONFIDENCE_RANK.get(source["confidence"], 0)
+        prefer_new = replace_identity or (not conflict and valid and (previous in {"", UNKNOWN} or stronger))
+        if prefer_new:
+            if valid:
+                sources[field] = new_source
+        else:
+            current[field] = previous
+            if previous not in {"", UNKNOWN}:
+                sources[field] = source
+
+    if not profile.services and old.get("services"):
+        current["services"] = old["services"]
+        sources["services"] = old_sources.get("services", old_source)
+    elif profile.services:
+        sources["services"] = new_source
+    identity_sources = [sources[field] for field in IDENTITY_FIELDS if field in sources]
+    if identity_sources:
+        best = max(identity_sources, key=lambda source: (CONFIDENCE_RANK.get(source["confidence"], 0), source["at"]))
+        current["confidence"] = best["confidence"]
+        current["evidence"] = best["evidence"]
+    current["field_sources"] = sources
+    current["latest_evidence"] = profile.evidence
+    return current
 
 
 class Store:
@@ -252,7 +308,9 @@ class Store:
                         if notify:
                             self._enqueue(db, "return", now, mac)
                         notify_on_return = 0
-                vendor = old["vendor"] if observation.vendor == UNKNOWN else observation.vendor
+                # Existing installations have one stored MAC maker field and
+                # do not mark whether an operator edited it. Preserve its value.
+                vendor = old["vendor"] if old["vendor"] not in {"", UNKNOWN} else observation.vendor
                 db.execute(
                     """UPDATE devices SET ips = ?, vendor = ?, last_seen = ?, online = 1,
                        misses = 0, notify_on_return = ? WHERE mac = ?""",
@@ -317,12 +375,14 @@ class Store:
 
     def save_mdns_profiles(self, profiles, now):
         with self.connection(write=True) as db:
-            db.executemany(
-                """INSERT INTO mdns_profiles (mac, data, observed_at) VALUES (?, ?, ?)
-                   ON CONFLICT(mac) DO UPDATE SET data = excluded.data, observed_at = excluded.observed_at""",
-                ((mac, json.dumps(asdict(profile), ensure_ascii=False), now) for mac, profile in profiles.items()),
-            )
             for mac, profile in profiles.items():
+                prior = db.execute("SELECT data, observed_at FROM mdns_profiles WHERE mac = ?", (mac,)).fetchone()
+                merged = merge_mdns_profile(profile, now, prior)
+                db.execute(
+                    """INSERT INTO mdns_profiles (mac, data, observed_at) VALUES (?, ?, ?)
+                       ON CONFLICT(mac) DO UPDATE SET data = excluded.data, observed_at = excluded.observed_at""",
+                    (mac, json.dumps(merged, ensure_ascii=False), now),
+                )
                 for ip, hosts in profile.addresses.items():
                     owner = db.execute("SELECT known_hosts FROM mdns_ipv4_owners WHERE ip = ? AND mac = ?", (ip, mac)).fetchone()
                     if owner is None:
@@ -343,6 +403,11 @@ class Store:
                 row["mac"]: {**json.loads(row["data"]), "observed_at": row["observed_at"]}
                 for row in db.execute("SELECT * FROM mdns_profiles")
             }
+
+    def mdns_profile(self, mac):
+        with self.connection() as db:
+            row = db.execute("SELECT data, observed_at FROM mdns_profiles WHERE mac = ?", (mac,)).fetchone()
+            return {**json.loads(row["data"]), "observed_at": row["observed_at"]} if row else None
 
     def fail_scan(self, now, detail):
         with self.connection(write=True) as db:

@@ -28,7 +28,11 @@ SORT_LABELS = {
     "ip": "IPアドレス順",
     "mac": "MACアドレス順",
 }
-EDIT_LABELS = {"name": "機器名", "location": "設置場所", "purpose": "用途", "notes": "備考"}
+EDIT_LABELS = {"name": "手動登録名称", "location": "設置場所", "purpose": "用途", "notes": "備考"}
+MDNS_FIELD_LABELS = {
+    "name": "自動識別名称", "maker": "メーカー", "model": "推定型式",
+    "kind": "機器種別", "services": "公開サービス",
+}
 
 
 def display_time(value):
@@ -41,7 +45,12 @@ def display_ips(value):
 
 def visible_name(row, profiles):
     auto_name = profiles.get(row["mac"], {}).get("name", UNKNOWN)
-    return row["name"] or (auto_name if auto_name != UNKNOWN else "")
+    manual_name = row["name"] if row["name"] != UNKNOWN else ""
+    if not auto_name or auto_name == UNKNOWN:
+        return manual_name
+    if manual_name and auto_name.casefold() != manual_name.casefold():
+        return f"{auto_name}（{manual_name}）"
+    return auto_name
 
 
 def filtered_devices(rows, args, profiles):
@@ -210,7 +219,7 @@ def create_app(config, auth=None):
         return render_template(
             "dashboard.html", status=status, running=running, rows=filtered_devices(rows, request.args, profiles),
             total=len(rows), online=online, approved=approved, sort_labels=SORT_LABELS,
-            profiles=profiles, visible_name=visible_name,
+            profiles=profiles, visible_name=visible_name, mdns_field_labels=MDNS_FIELD_LABELS,
         )
 
     @app.route("/devices/<mac>/edit", methods=["GET", "POST"])
@@ -218,17 +227,18 @@ def create_app(config, auth=None):
         row = store.device(mac)
         if row is None:
             abort(404)
+        profile = store.mdns_profile(mac)
         if request.method == "POST":
             form = {field: request.form.get(field, "").strip() for field in EDIT_FIELDS}
             if any(len(form[field]) > maximum for field, maximum in EDIT_FIELDS.items()):
                 flash("各項目の文字数制限を確認してください。", "error")
                 return render_template(
-                    "edit.html", row=row, form=form, fields=EDIT_FIELDS, labels=EDIT_LABELS,
+                    "edit.html", row=row, form=form, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile,
                 ), 400
             store.save_device(mac, **form)
             flash("機器情報を保存しました。", "success")
             return redirect(url_for("dashboard"), code=303)
-        return render_template("edit.html", row=row, form=row, fields=EDIT_FIELDS, labels=EDIT_LABELS)
+        return render_template("edit.html", row=row, form=row, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile)
 
     @app.post("/devices/<mac>/<action>")
     def change_approval(mac, action):

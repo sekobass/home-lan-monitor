@@ -100,13 +100,25 @@ def check_page(browser, options, base_url, profile, screenshots):
         ) == (3 if profile == "desktop" else 1)
         if screenshots:
             page.screenshot(path=str(screenshots / f"{profile}.png"), full_page=True)
-        identified = page.locator(".device").filter(has=page.get_by_role("heading", name="スマートフォン"))
+        identified = page.locator(".device").filter(
+            has=page.get_by_role("heading", name="iPad（スマートフォン）"))
+        expect(identified.get_by_text("タブレット", exact=True)).to_be_visible()
         expect(identified.get_by_text("ipad.local", exact=True)).to_be_hidden()
         identified.get_by_text("mDNS・Bonjour情報", exact=True).click()
         expect(identified.get_by_text("ipad.local", exact=True)).to_be_visible()
         expect(identified.get_by_text("_companion-link._tcp", exact=True)).to_be_visible()
         assert page.evaluate(no_overflow), f"{profile}: mDNS 詳細表示に横スクロールが発生しました"
         identified.get_by_text("mDNS・Bonjour情報", exact=True).click()
+
+        identified.get_by_role("link", name="編集").click()
+        expect(page.get_by_text("自動識別名称", exact=True)).to_be_visible()
+        page.get_by_label("手動登録名称").fill("テスト用タブレット")
+        page.get_by_role("button", name="保存", exact=True).click()
+        expect(page.get_by_role("heading", name="iPad（テスト用タブレット）")).to_be_visible()
+        page.locator(".device").filter(has=page.get_by_role("heading", name="iPad（テスト用タブレット）")).get_by_role(
+            "link", name="編集").click()
+        page.get_by_label("手動登録名称").fill("スマートフォン")
+        page.get_by_role("button", name="保存", exact=True).click()
 
         page.locator(".metric.attention").click()
         expect(page.locator(".device")).to_have_count(2)
