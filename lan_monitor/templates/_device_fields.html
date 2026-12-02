@@ -1,0 +1,11 @@
+{% macro acquired_field(label, value, copy=false, mono=false, badge=none) %}
+<div class="acquired-field">
+  <dt>{{ label }}</dt>
+  <dd{% if copy %} class="copyable"{% endif %}>
+    <span{% if copy %} data-copy-value{% endif %}{% if mono %} class="mono"{% elif badge %} class="badge {{ badge }}"{% endif %}>{{ value }}</span>
+    {% if copy and value and value != '不明' %}
+    <button class="button copy-button" type="button" data-copy="{{ label }}" aria-label="{{ label }}をコピー" hidden>コピー</button>
+    {% endif %}
+  </dd>
+</div>
+{% endmacro %}

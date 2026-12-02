@@ -163,6 +163,12 @@ def check_preferences(page, profile):
     expect(heading).to_have_attribute("aria-sort", "ascending")
     expect(page.locator('col[data-column="reported_name"]')).to_have_attribute("width", "244")
     click_grid(page, page.locator(".device").get_by_role("link", name="編集"), profile)
+    page.get_by_label("手動登録名称").fill("キャンセルで破棄")
+    page.get_by_role("link", name="キャンセル").click()
+    expect(page.locator(".device")).to_have_count(1)
+    expect(heading).to_have_attribute("aria-sort", "ascending")
+    expect(page.get_by_role("heading", name="iPad（スマートフォン）")).to_be_visible()
+    click_grid(page, page.locator(".device").get_by_role("link", name="編集"), profile)
     page.get_by_role("button", name="保存", exact=True).click()
     expect(page.get_by_text("機器情報を保存しました。", exact=True)).to_be_visible()
     expect(page.locator(".device")).to_have_count(1)
@@ -210,8 +216,51 @@ def check_refresh(page, table, fixture, profile):
     assert len(requests) == 1, (profile, requests)
     assert table.evaluate(positions) == before, (profile, before, table.evaluate(positions))
     expect(fixture.locator("details[open]")).to_have_count(1)
-    expect(fixture.get_by_text("名称の取得元", exact=True)).to_be_visible()
+    expect(fixture.get_by_text("機器申告名称の取得元", exact=True)).to_be_visible()
     click_grid(page, summary, profile)
+
+
+def check_edit_information(page, profile):
+    title = page.get_by_role("heading", name="機器情報の編集")
+    expect(title).to_be_visible()
+    edit_grid = page.locator(".acquired-section > .acquired-grid")
+    assert edit_grid.evaluate(
+        "grid => getComputedStyle(grid).gridTemplateColumns.split(' ').length"
+    ) == (1 if profile.startswith("phone") else 2)
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    expect(edit_grid.locator("dt")).to_have_count(12)
+    expect(edit_grid.get_by_text("Apple", exact=True)).to_be_visible()
+    expect(edit_grid.get_by_text(REPORTED_NAME, exact=True)).to_be_visible()
+    details = page.locator(".device-edit-panel details")
+    expect(details.get_by_text("ipad.local", exact=True)).to_be_hidden()
+    details.locator("summary").click()
+    expect(details.get_by_text("ipad.local", exact=True)).to_be_visible()
+    expect(details.get_by_text("機器申告名称の取得元", exact=True)).to_be_visible()
+    expect(details.get_by_text("mDNS情報の最終取得日時（JST）", exact=True)).to_be_visible()
+
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    status = page.locator("[data-copy-status]")
+    for label, expected in (("現在のIPアドレス", "192.168.3.10, 192.168.3.11"), ("MACアドレス", A)):
+        page.get_by_role("button", name=f"{label}をコピー").click()
+        expect(status).to_have_text(f"{label}をコピーしました。")
+        assert page.evaluate("navigator.clipboard.readText()") == expected
+
+    # Loopback exposes the modern API even over HTTP. Remove it to exercise
+    # the selection-based copy path used at the Raspberry Pi's LAN address.
+    page.evaluate("""() => {
+        window.readTestClipboard = navigator.clipboard.readText.bind(navigator.clipboard);
+        Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true});
+    }""")
+    for label, expected in (("機器申告名称", REPORTED_NAME), ("ホスト名", "ipad.local")):
+        page.get_by_role("button", name=f"{label}をコピー").click()
+        expect(status).to_have_text(f"{label}をコピーしました。")
+        assert page.evaluate("window.readTestClipboard()") == expected
+
+    page.evaluate("document.execCommand = () => false")
+    page.get_by_role("button", name="ホスト名をコピー").click()
+    expect(status).to_have_text("選択された文字を手動でコピーしてください。")
+    assert page.evaluate("window.getSelection().toString()") == "ipad.local"
+    details.locator("summary").click()
 
 
 def check_page(browser, options, base_url, profile, screenshots):
@@ -263,7 +312,14 @@ def check_page(browser, options, base_url, profile, screenshots):
         check_refresh(page, table, identified, profile)
         assert page.evaluate(no_overflow)
 
+        click_grid(page, offline.get_by_role("link", name="編集"), profile)
+        expect(page.get_by_text("最終検出IPアドレス", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="機器申告名称をコピー")).to_have_count(0)
+        page.get_by_role("link", name="キャンセル").click()
         click_grid(page, identified.get_by_role("link", name="編集"), profile)
+        check_edit_information(page, profile)
+        if screenshots:
+            page.screenshot(path=str(screenshots / f"{profile}-edit.png"), full_page=True)
         page.get_by_label("手動登録名称").fill("テスト用タブレット")
         page.clock.fast_forward(31000)
         expect(page.get_by_label("手動登録名称")).to_have_value("テスト用タブレット")
@@ -314,7 +370,7 @@ def check_page(browser, options, base_url, profile, screenshots):
         expect(page.get_by_role("heading", name="IPアドレス変更")).to_be_visible()
         assert page.evaluate(no_overflow)
         assert not errors, errors
-        print(f"{profile}: 固定列・列幅・設定復元・自動更新・省略表示・承認確認・CSV・履歴 OK")
+        print(f"{profile}: 固定列・設定復元・自動更新・編集画面・コピー・保存とキャンセル・CSV・履歴 OK")
 
 
 

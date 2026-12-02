@@ -40,17 +40,16 @@ MDNS_FIELD_LABELS = {
 }
 
 
-def display_time(value):
-    return "—" if value is None else datetime.fromtimestamp(value, JAPAN).strftime("%Y-%m-%d %H:%M:%S")
+def display_time(value, unavailable="—"):
+    return unavailable if value is None else datetime.fromtimestamp(value, JAPAN).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def display_ips(value):
     return ", ".join(json.loads(value)) if value else "—"
 
 
-def visible_name(row, profiles):
-    auto_name = profiles.get(row["mac"], {}).get("name", UNKNOWN)
-    manual_name = row["name"] if row["name"] != UNKNOWN else ""
+def visible_name(manual_name, auto_name):
+    manual_name = manual_name if manual_name != UNKNOWN else ""
     if not auto_name or auto_name == UNKNOWN:
         return manual_name
     if manual_name and auto_name.casefold() != manual_name.casefold():
@@ -58,22 +57,25 @@ def visible_name(row, profiles):
     return auto_name
 
 
-def device_values(row, profile, reported, name):
+def device_values(row, profile, reported):
+    auto_name = profile.get("name") or UNKNOWN
+    maker = profile.get("maker")
     return {
         "approval": "承認済み" if row["approved"] else "未確認",
         "online": "オンライン" if row["online"] else "オフライン",
-        "name": name or "名称未設定",
-        "ip": display_ips(row["ips"]),
+        "name": visible_name(row["name"], auto_name) or "名称未設定",
+        "auto_name": auto_name,
+        "ip": (display_ips(row["ips"]) if row["ips"] else "") or UNKNOWN,
         "mac": row["mac"],
         "reported_name": reported["name"] if reported else UNKNOWN,
-        "maker": profile.get("maker") if profile.get("maker") not in {None, UNKNOWN} else row["vendor"],
-        "model": profile.get("model", UNKNOWN),
-        "kind": profile.get("kind", UNKNOWN),
-        "confidence": profile.get("confidence", UNKNOWN),
+        "maker": maker if maker and maker != UNKNOWN else row["vendor"] or UNKNOWN,
+        "model": profile.get("model") or UNKNOWN,
+        "kind": profile.get("kind") or UNKNOWN,
+        "confidence": profile.get("confidence") or UNKNOWN,
         "location": row["location"] or "—",
         "purpose": row["purpose"] or "—",
-        "first": display_time(row["first_seen"]),
-        "recent": display_time(row["last_seen"]),
+        "first": display_time(row["first_seen"], UNKNOWN),
+        "recent": display_time(row["last_seen"], UNKNOWN),
         "notes": row["notes"] or "—",
     }
 
@@ -106,10 +108,10 @@ def filtered_devices(rows, filters, profiles, reported_names):
         if online in {"0", "1"} and row["online"] != int(online):
             continue
         profile = profiles.get(row["mac"], {})
-        values = device_values(row, profile, reported_names.get(row["mac"]), visible_name(row, profiles))
+        values = device_values(row, profile, reported_names.get(row["mac"]))
         if any(term not in values[key].casefold() for key, term in column_terms):
             continue
-        searchable = (*values.values(), row["name"], row["vendor"], profile.get("name", ""),
+        searchable = (*values.values(), row["name"], row["vendor"],
                       *profile.get("hostnames", ()), *profile.get("services", ()))
         if query and not any(query in value.casefold() for value in searchable):
             continue
@@ -292,20 +294,23 @@ def create_app(config, auth=None):
         row = store.device(mac)
         if row is None:
             abort(404)
-        profile = store.mdns_profile(mac)
-        back_url = dashboard_return_url("devices")
+        form = row
+        status = 200
         if request.method == "POST":
             form = {field: request.form.get(field, "").strip() for field in EDIT_FIELDS}
-            if any(len(form[field]) > maximum for field, maximum in EDIT_FIELDS.items()):
-                flash("各項目の文字数制限を確認してください。", "error")
-                return render_template(
-                    "edit.html", row=row, form=form, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile, back_url=back_url,
-                ), 400
-            store.save_device(mac, **form)
-            flash("機器情報を保存しました。", "success")
-            return redirect(dashboard_return_url(), code=303)
-        return render_template("edit.html", row=row, form=row, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile,
-                               back_url=back_url)
+            if all(len(form[field]) <= maximum for field, maximum in EDIT_FIELDS.items()):
+                store.save_device(mac, **form)
+                flash("機器情報を保存しました。", "success")
+                return redirect(dashboard_return_url(), code=303)
+            flash("各項目の文字数制限を確認してください。", "error")
+            status = 400
+        profile = store.mdns_profile(mac)
+        reported = store.reported_name(mac)
+        return render_template(
+            "edit.html", row=row, form=form, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile,
+            reported=reported, values=device_values(row, profile or {}, reported), mdns_field_labels=MDNS_FIELD_LABELS,
+            back_url=dashboard_return_url("devices"),
+        ), status
 
     @app.post("/devices/<mac>/<action>")
     def change_approval(mac, action):

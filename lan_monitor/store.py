@@ -432,6 +432,12 @@ class Store:
         with self.connection() as db:
             return {row["mac"]: row for row in db.execute("SELECT mac, name, source, observed_at FROM device_reported_names")}
 
+    def reported_name(self, mac):
+        with self.connection() as db:
+            return db.execute(
+                "SELECT name, source, observed_at FROM device_reported_names WHERE mac = ?", (mac,)
+            ).fetchone()
+
     def fail_scan(self, now, detail):
         with self.connection(write=True) as db:
             self._event(db, now, "scan_error", detail=detail)
