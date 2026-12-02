@@ -102,7 +102,7 @@ class AmazonFriendlyNameTests(unittest.TestCase):
             self.assertEqual((result.name, result.model, result.kind), (UNKNOWN, UNKNOWN, UNKNOWN))
             self.assertIn("機器名の識別根拠が一致しません", result.evidence)
 
-    def test_rescan_updates_an_existing_device_without_leaking_the_label(self):
+    def test_rescan_updates_an_existing_device_and_protects_the_reported_name(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = config_at(Path(directory))
             store = Store(cfg.database)
@@ -147,6 +147,10 @@ class AmazonFriendlyNameTests(unittest.TestCase):
             self.assertEqual(page.status_code, 200)
             html = page.get_data(as_text=True)
             self.assertIn("Fire TV Stick（リビング）", html)
+            self.assertEqual(store.reported_names()[A]["name"], label)
+            self.assertIn(label, html)
             for output in (stored, "\n".join(logs.output), html):
-                for private in (OWNER_NAME, "3番目", "secret-token-fixture", label):
+                for private in ("secret-token-fixture", f"n={label}"):
                     self.assertNotIn(private, output)
+            for output in (repr(store.mdns_profile(A)), "\n".join(logs.output)):
+                self.assertNotIn(OWNER_NAME, output)

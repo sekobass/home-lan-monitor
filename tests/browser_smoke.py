@@ -17,11 +17,14 @@ from werkzeug.security import generate_password_hash
 
 from lan_monitor.config import Config
 from lan_monitor.mdns import Profile
+from lan_monitor.reported_names import ReportedName
 from lan_monitor.scanner import Observation
 from lan_monitor.store import Store, timestamp
 
 from .test_monitor import A, B, C, observed
 from .test_web import PASSWORD
+
+REPORTED_NAME = "家族の１台目のiPad"
 
 
 def prepare_fixture(directory, port):
@@ -61,6 +64,7 @@ database = "monitor.sqlite3"
         A: Profile(
             {"192.168.3.10": ("ipad.local",)}, ("ipad.local",), ("_companion-link._tcp",),
             "iPad", "Apple", "不明", "タブレット", "中", ("ホスト名からAppleを推定",),
+            ReportedName(REPORTED_NAME, "サービスインスタンス名（_airplay._tcp）", 2),
         )
     }, now - 7)
     notice = store.due_notification(now)
@@ -95,9 +99,34 @@ def check_page(browser, options, base_url, profile, screenshots):
         expect(page.get_by_text("送信成功", exact=True)).to_be_visible()
         no_overflow = "() => document.documentElement.scrollWidth <= window.innerWidth"
         assert page.evaluate(no_overflow), f"{profile}: ダッシュボードに横スクロールが発生しました"
-        assert page.locator(".device-grid").evaluate(
-            "(grid) => getComputedStyle(grid).gridTemplateColumns.split(' ').length"
-        ) == (3 if profile == "desktop" else 1)
+        expect(page.locator(".device-table th")).to_have_count(17)
+        table = page.get_by_role("region", name="機器一覧テーブル")
+        assert table.evaluate("(element) => element.scrollWidth > element.clientWidth")
+        expect(page.get_by_text(REPORTED_NAME, exact=True)).to_be_visible()
+        col = page.locator('col[data-column="reported_name"]')
+        heading = page.locator('th[data-column-heading="reported_name"]')
+        original_width = heading.evaluate("(element) => element.getBoundingClientRect().width")
+        resize = page.get_by_role("button", name="機器申告名称の列幅変更")
+        resize.press("ArrowRight")
+        expect(col).to_have_attribute("width", "244")
+        assert heading.evaluate("(element) => element.getBoundingClientRect().width") > original_width
+        if profile == "desktop":
+            resize.scroll_into_view_if_needed()
+            handle = resize.bounding_box()
+            x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 32, y, steps=4)
+            page.mouse.up()
+            expect(col).to_have_attribute("width", "276")
+        page.get_by_role("link", name="機器申告名称", exact=True).click()
+        expect(heading).to_have_attribute("aria-sort", "ascending")
+        expect(col).to_have_attribute("width", "276" if profile == "desktop" else "244")
+        page.get_by_text("列フィルター", exact=True).click()
+        page.get_by_label("機器申告名称のフィルター").fill("１台目")
+        page.get_by_role("button", name="列フィルターを適用").click()
+        expect(page.locator(".device")).to_have_count(1)
+        page.get_by_role("link", name="解除", exact=True).click()
         if screenshots:
             page.screenshot(path=str(screenshots / f"{profile}.png"), full_page=True)
         identified = page.locator(".device").filter(
@@ -107,6 +136,7 @@ def check_page(browser, options, base_url, profile, screenshots):
         identified.get_by_text("mDNS・Bonjour情報", exact=True).click()
         expect(identified.get_by_text("ipad.local", exact=True)).to_be_visible()
         expect(identified.get_by_text("_companion-link._tcp", exact=True)).to_be_visible()
+        expect(identified.get_by_text("名称の取得元", exact=True)).to_be_visible()
         assert page.evaluate(no_overflow), f"{profile}: mDNS 詳細表示に横スクロールが発生しました"
         identified.get_by_text("mDNS・Bonjour情報", exact=True).click()
 
@@ -143,11 +173,17 @@ def check_page(browser, options, base_url, profile, screenshots):
         with page.expect_download() as download:
             page.get_by_role("link", name="機器CSV").click()
         assert download.value.suggested_filename == "home-lan-devices.csv"
+        assert REPORTED_NAME not in download.value.path().read_text(encoding="utf-8-sig")
+        page.get_by_text("CSV出力設定", exact=True).click()
+        page.get_by_label("機器申告名称を含める", exact=False).check()
+        with page.expect_download() as download:
+            page.get_by_role("button", name="選択した項目でCSV出力").click()
+        assert REPORTED_NAME in download.value.path().read_text(encoding="utf-8-sig")
         page.get_by_role("link", name="検出履歴").click()
         expect(page.get_by_role("heading", name="IPアドレス変更")).to_be_visible()
         assert page.evaluate(no_overflow), f"{profile}: 検出履歴に横スクロールが発生しました"
         assert not errors, errors
-        print(f"{profile}: ログイン・カード表示・mDNS詳細・絞り込み・確認ダイアログ・編集・CSV・履歴 OK")
+        print(f"{profile}: ログイン・17列・列幅変更・フィルター・mDNS詳細・承認解除確認・編集・CSV・履歴 OK")
 
 
 def main():

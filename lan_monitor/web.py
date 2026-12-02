@@ -17,17 +17,21 @@ from werkzeug.security import check_password_hash
 
 from .auth import Auth
 from .scanner import UNKNOWN
-from .store import EVENT_LABELS, Store, timestamp
+from .store import CONFIDENCE_RANK, EVENT_LABELS, Store, timestamp
 
 JAPAN = ZoneInfo("Asia/Tokyo")
 EDIT_FIELDS = {"name": 100, "location": 100, "purpose": 100, "notes": 1000}
-SORT_LABELS = {
-    "recent": "最終検出が新しい順",
-    "first": "初回検出が新しい順",
-    "name": "機器名順",
-    "ip": "IPアドレス順",
-    "mac": "MACアドレス順",
-}
+DEVICE_COLUMNS = (
+    ("approval", "承認状態", 106), ("online", "接続状態", 116),
+    ("name", "名称", 224), ("ip", "IPアドレス", 150), ("mac", "MACアドレス", 175),
+    ("reported_name", "機器申告名称", 232), ("maker", "メーカー", 142),
+    ("model", "推定型式", 152), ("kind", "機器種別", 140), ("confidence", "識別確度", 104),
+    ("location", "設置場所", 130), ("purpose", "用途", 130),
+    ("first", "初回検出日時", 175), ("recent", "最終検出日時", 175),
+    ("notes", "備考", 192), ("details", "mDNS・Bonjour詳細", 202), ("actions", "操作", 164),
+)
+SORT_COLUMNS = {key for key, _, _ in DEVICE_COLUMNS[:-2]}
+TEXT_FILTER_COLUMNS = DEVICE_COLUMNS[2:-2]
 EDIT_LABELS = {"name": "手動登録名称", "location": "設置場所", "purpose": "用途", "notes": "備考"}
 MDNS_FIELD_LABELS = {
     "name": "自動識別名称", "maker": "メーカー", "model": "推定型式",
@@ -53,35 +57,78 @@ def visible_name(row, profiles):
     return auto_name
 
 
-def filtered_devices(rows, args, profiles):
-    approval = args.get("approval", "")
-    online = args.get("online", "")
+def device_values(row, profile, reported, name):
+    return {
+        "approval": "承認済み" if row["approved"] else "未確認",
+        "online": "オンライン" if row["online"] else "オフライン",
+        "name": name or "名称未設定",
+        "ip": display_ips(row["ips"]),
+        "mac": row["mac"],
+        "reported_name": reported["name"] if reported else UNKNOWN,
+        "maker": profile.get("maker") if profile.get("maker") not in {None, UNKNOWN} else row["vendor"],
+        "model": profile.get("model", UNKNOWN),
+        "kind": profile.get("kind", UNKNOWN),
+        "confidence": profile.get("confidence", UNKNOWN),
+        "location": row["location"] or "—",
+        "purpose": row["purpose"] or "—",
+        "first": display_time(row["first_seen"]),
+        "recent": display_time(row["last_seen"]),
+        "notes": row["notes"] or "—",
+    }
+
+
+def device_filters(args):
+    filters = {}
+    for key in ("q", "approval", "online", *(f"filter_{column}" for column, _, _ in TEXT_FILTER_COLUMNS)):
+        value = args.get(key, "").strip()[:256]
+        if value:
+            filters[key] = value
     sort = args.get("sort", "recent")
-    query = args.get("q", "").strip()[:200].casefold()
+    filters["sort"] = sort if sort in SORT_COLUMNS else "recent"
+    direction = args.get("direction")
+    filters["direction"] = direction if direction in {"asc", "desc"} else (
+        "desc" if filters["sort"] in {"recent", "first"} else "asc"
+    )
+    return filters
+
+
+def filtered_devices(rows, filters, profiles, reported_names):
+    approval = filters.get("approval", "")
+    online = filters.get("online", "")
+    query = filters.get("q", "").casefold()
+    column_terms = [(key, filters[f"filter_{key}"].casefold()) for key, _, _ in TEXT_FILTER_COLUMNS
+                    if f"filter_{key}" in filters]
     matches = []
     for row in rows:
         if approval in {"0", "1"} and row["approved"] != int(approval):
             continue
         if online in {"0", "1"} and row["online"] != int(online):
             continue
-        if query:
-            profile = profiles.get(row["mac"], {})
-            values = (
-                *(row[field] for field in (*EDIT_FIELDS, "mac", "ips", "vendor")),
-                profile.get("name", ""), profile.get("maker", ""), profile.get("model", ""),
-                *profile.get("hostnames", ()), *profile.get("services", ()),
-            )
-            if not any(query in value.casefold() for value in values):
-                continue
-        matches.append(row)
-    key = {
-        "recent": lambda row: -row["last_seen"],
-        "first": lambda row: -row["first_seen"],
-        "name": lambda row: visible_name(row, profiles).casefold(),
-        "ip": lambda row: tuple(map(ipaddress.IPv4Address, json.loads(row["ips"]))),
-        "mac": lambda row: row["mac"],
-    }.get(sort, lambda row: -row["last_seen"])
-    return sorted(matches, key=lambda row: (key(row), row["mac"]))
+        profile = profiles.get(row["mac"], {})
+        values = device_values(row, profile, reported_names.get(row["mac"]), visible_name(row, profiles))
+        if any(term not in values[key].casefold() for key, term in column_terms):
+            continue
+        searchable = (*values.values(), row["name"], row["vendor"], profile.get("name", ""),
+                      *profile.get("hostnames", ()), *profile.get("services", ()))
+        if query and not any(query in value.casefold() for value in searchable):
+            continue
+        matches.append((row, values))
+
+    sort = filters["sort"]
+
+    def key(record):
+        row, values = record
+        if sort == "ip":
+            return tuple(map(ipaddress.IPv4Address, json.loads(row["ips"])))
+        if sort in {"first", "recent"}:
+            return row["first_seen" if sort == "first" else "last_seen"]
+        if sort == "confidence":
+            return CONFIDENCE_RANK.get(values[sort], 0)
+        return values[sort].casefold()
+
+    # Keep the MAC tie-break stable when the chosen direction changes.
+    matches.sort(key=lambda record: record[0]["mac"])
+    return sorted(matches, key=key, reverse=filters["direction"] == "desc")
 
 
 def csv_response(filename, headers, rows):
@@ -213,13 +260,24 @@ def create_app(config, auth=None):
         profiles = store.mdns_profiles()
         online = sum(row["online"] for row in rows)
         approved = sum(row["approved"] for row in rows)
+        filters = device_filters(request.args)
+        reported_names = store.reported_names()
+        sort_links = {
+            key: url_for("dashboard", _anchor="devices", **(
+                filters | {"sort": key, "direction": "desc" if filters["sort"] == key and filters["direction"] == "asc" else "asc"}
+            ))
+            for key in SORT_COLUMNS
+        }
         now = timestamp()
         heartbeat = status["heartbeat"]
         running = heartbeat is not None and 0 <= now - heartbeat <= config.timeout + 35
         return render_template(
-            "dashboard.html", status=status, running=running, rows=filtered_devices(rows, request.args, profiles),
-            total=len(rows), online=online, approved=approved, sort_labels=SORT_LABELS,
-            profiles=profiles, visible_name=visible_name, mdns_field_labels=MDNS_FIELD_LABELS,
+            "dashboard.html", status=status, running=running,
+            rows=filtered_devices(rows, filters, profiles, reported_names),
+            total=len(rows), online=online, approved=approved, columns=DEVICE_COLUMNS,
+            filters=filters, text_filter_columns=TEXT_FILTER_COLUMNS, sort_links=sort_links,
+            column_filters_active=any(key.startswith("filter_") for key in filters),
+            profiles=profiles, reported_names=reported_names, mdns_field_labels=MDNS_FIELD_LABELS,
         )
 
     @app.route("/devices/<mac>/edit", methods=["GET", "POST"])
@@ -280,21 +338,28 @@ def create_app(config, auth=None):
             next_cursor=rows[49]["id"] if len(rows) > 50 else None, before=before,
         )
 
-    @app.get("/devices.csv")
+    @app.route("/devices.csv", methods=["GET", "POST"])
     def devices_csv():
         _, rows = store.dashboard()
         profiles = store.mdns_profiles()
-        return csv_response(
-            "home-lan-devices.csv",
-            ("承認状態", "接続状態", "機器名", "IPアドレス", "MACアドレス", "メーカー", "設置場所", "用途",
-             "初回検出（JST）", "最終検出（JST）", "備考"),
-            (
-                ("承認済み" if row["approved"] else "未確認", "オンライン" if row["online"] else "オフライン",
-                 row["name"], display_ips(row["ips"]), row["mac"], row["vendor"], row["location"], row["purpose"],
-                 display_time(row["first_seen"]), display_time(row["last_seen"]), row["notes"])
-                for row in filtered_devices(rows, request.args, profiles)
-            ),
-        )
+        reported_names = store.reported_names()
+        include_reported = request.method == "POST" and request.form.get("include_reported_name") == "1"
+        headers = ("承認状態", "接続状態", "機器名", "IPアドレス", "MACアドレス")
+        if include_reported:
+            headers += ("機器申告名称",)
+        headers += ("メーカー", "設置場所", "用途", "初回検出（JST）", "最終検出（JST）", "備考")
+
+        selected = filtered_devices(rows, device_filters(request.args), profiles, reported_names)
+
+        def csv_rows():
+            for row, values in selected:
+                record = (values["approval"], values["online"], row["name"], values["ip"], row["mac"])
+                if include_reported:
+                    reported = reported_names.get(row["mac"])
+                    record += (reported["name"] if reported else "",)
+                yield record + (row["vendor"], row["location"], row["purpose"], values["first"], values["recent"], row["notes"])
+
+        return csv_response("home-lan-devices.csv", headers, csv_rows())
 
     @app.get("/history.csv")
     def history_csv():

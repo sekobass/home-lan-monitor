@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS mdns_ipv4_owners (
     blocked_until INTEGER NOT NULL,
     known_hosts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS device_reported_names (
+    mac TEXT PRIMARY KEY REFERENCES devices(mac),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 256),
+    source TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL
+);
 """
 
 # Wait beyond the usual 120-second mDNS address-record TTL after IP reuse.
@@ -121,6 +128,7 @@ def ip_set(ips):
 def merge_mdns_profile(profile, now, prior=None):
     """Keep confirmed fields independently of the latest network observation."""
     current = asdict(profile)
+    current.pop("reported_name")
     old = json.loads(prior["data"]) if prior else {}
     old_time = prior["observed_at"] if prior else 0
     new_source = {"at": now, "confidence": profile.confidence, "evidence": profile.evidence}
@@ -383,6 +391,17 @@ class Store:
                        ON CONFLICT(mac) DO UPDATE SET data = excluded.data, observed_at = excluded.observed_at""",
                     (mac, json.dumps(merged, ensure_ascii=False), now),
                 )
+                reported = profile.reported_name
+                if reported is not None:
+                    db.execute(
+                        """INSERT INTO device_reported_names (mac, name, source, priority, observed_at)
+                           VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(mac) DO UPDATE SET name = excluded.name, source = excluded.source,
+                               priority = excluded.priority, observed_at = excluded.observed_at
+                           WHERE excluded.priority >= device_reported_names.priority
+                             AND excluded.observed_at >= device_reported_names.observed_at""",
+                        (mac, reported.name, reported.source, reported.priority, now),
+                    )
                 for ip, hosts in profile.addresses.items():
                     owner = db.execute("SELECT known_hosts FROM mdns_ipv4_owners WHERE ip = ? AND mac = ?", (ip, mac)).fetchone()
                     if owner is None:
@@ -408,6 +427,10 @@ class Store:
         with self.connection() as db:
             row = db.execute("SELECT data, observed_at FROM mdns_profiles WHERE mac = ?", (mac,)).fetchone()
             return {**json.loads(row["data"]), "observed_at": row["observed_at"]} if row else None
+
+    def reported_names(self):
+        with self.connection() as db:
+            return {row["mac"]: row for row in db.execute("SELECT mac, name, source, observed_at FROM device_reported_names")}
 
     def fail_scan(self, now, detail):
         with self.connection(write=True) as db:
