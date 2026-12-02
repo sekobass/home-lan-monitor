@@ -17,14 +17,14 @@ class Hint:
 # variant. Returned names and kinds are constants, even for friendly names.
 RULES = (
     ("Amazon", "Fire TV Stick", "ストリーミング端末",
-     r"(?:amazon[ -]+)?fire[ -]*tv[ -]*stick(?:[ -]+(?P<model>4k(?:[ -]+max)?|lite))?|(?:アマゾン[ -]*)?ファイ[アヤ]ー?[ -]*tv[ -]*スティック"),
+     r"(?:amazon[ -]+)?fire[ -]*tv[ -]*stick(?:[ -]*(?P<model>4k(?:[ -]*max)?|lite))?|(?:アマゾン[ -]*)?ファイ[アヤ]ー?[ -]*tv[ -]*スティック"),
     ("Amazon", "Fire TV", "ストリーミング端末", r"(?:amazon[ -]+)?fire[ -]*tv"),
     ("Amazon", "Fire TV", "ストリーミング端末", r"(?P<model>AFT[A-Z0-9]{1,6})"),
     ("Amazon", "Echo Show", "スマートディスプレイ",
-     r"(?:amazon[ -]+)?(?:echo[ -]*show(?:[ -]+(?P<model>5|8|10|11|15|21))?|エコー[ -]*ショー)"),
-    ("Amazon", "Echo", "スマートスピーカー", r"(?:amazon[ -]+)?(?:echo(?:[ -]+(?P<model>dot|pop|studio))?|エコー)"),
+     r"(?:amazon[ -]+)?(?:echo[ -]*show(?:[ -]*(?P<model>5|8|10|11|15|21))?|エコー[ -]*ショー)"),
+    ("Amazon", "Echo", "スマートスピーカー", r"(?:amazon[ -]+)?(?:echo(?:[ -]*(?P<model>dot|pop|studio))?|エコー)"),
     ("Amazon", "Fireタブレット", "タブレット",
-     r"(?:amazon[ -]+)?(?:fire[ -]+(?P<model>hd[ -]+(?:7|8|10)(?:[ -]+plus)?|max[ -]+11|7)|fire[ -]*(?:tablet|タブレット))"),
+     r"(?:amazon[ -]+)?(?:fire[ -]*(?P<model>hd[ -]*(?:7|8|10)(?:[ -]*plus)?|max[ -]*11|7)|fire[ -]*(?:tablet|タブレット))"),
     ("Amazon", "Amazon Fire", "", r"amazon[ -]+fire"),
     ("Apple", "iPad", "タブレット", r"ipad(?P<model>\d{1,2},\d{1,2})|ipad(?:[ -]*(?:pro|air|mini))?(?=\d|[^a-z0-9]|$)"),
     ("Apple", "iPhone", "スマートフォン", r"iphone(?P<model>\d{1,2},\d{1,2})|iphone(?=\d|[^a-z0-9]|$)"),
@@ -66,6 +66,9 @@ PRODUCT_RULES = tuple(
 )
 PRODUCT_PARENTS = {"Fire TV Stick": "Fire TV", "Fire TV": "Amazon Fire", "Fireタブレット": "Amazon Fire",
                    "Echo Show": "Echo"}
+AMAZON_FRIENDLY_PRODUCTS = {"Fire TV Stick", "Echo", "Echo Show", "Fireタブレット"}
+# Reject URL, email and key/value-like labels before looking for a token.
+UNSAFE_FRIENDLY_NAME = re.compile(r"[@:/\\?#=%<>&]|\b(?:[a-z0-9-]+\.)+[a-z]{2,63}\b", re.I | re.ASCII)
 MAKERS = {
     "apple": "Apple", "apple inc": "Apple", "apple inc.": "Apple",
     "sony": "Sony", "sony corporation": "Sony", "sony group corporation": "Sony",
@@ -97,9 +100,12 @@ def _model(name, value):
     if name in {"iPad", "iPhone"}:
         return name + value
     if name == "Fire TV Stick":
-        return f"{name} {value.replace('-', ' ').title()}"
+        variant = {"4k": "4K", "4kmax": "4K Max", "lite": "Lite"}[re.sub(r"[ -]+", "", value).lower()]
+        return f"{name} {variant}"
     if name == "Fireタブレット":
-        return "Fire " + value.upper().replace("-", " ").replace("PLUS", "Plus").replace("MAX", "Max")
+        compact = re.sub(r"[ -]+", "", value).lower()
+        series, size, plus = re.fullmatch(r"(hd|max)?(\d+)(plus)?", compact).groups()
+        return " ".join(part for part in ("Fire", {"hd": "HD", "max": "Max"}.get(series), size, "Plus" if plus else None) if part)
     if name in {"Echo", "Echo Show", "SwitchBot Hub"}:
         return f"{name} {value.title()}"
     if name == "Raspberry Pi":
@@ -114,10 +120,21 @@ def _model(name, value):
     return value.upper()
 
 
-def product_hints(text, *, exact=False, amazon_context=False):
+def _normalize_product_text(text):
     if len(text) > 160 or any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} and char != "\t" for char in text):
+        return ""
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
+def _hint_from_match(maker, name, kind, match):
+    value = match.groupdict().get("model")
+    return Hint(maker, name, _model(name, value) if value else "", kind)
+
+
+def product_hints(text, *, exact=False, amazon_context=False):
+    normalized = _normalize_product_text(text)
+    if not normalized:
         return ()
-    normalized = " ".join(unicodedata.normalize("NFKC", text).split())
     if exact:
         # Common factory numbering is not a product variant.
         normalized = re.sub(r" *\(\d{1,3}\)$", "", normalized, flags=re.ASCII)
@@ -136,6 +153,30 @@ def product_hints(text, *, exact=False, amazon_context=False):
             if (name == "Fire TV" and match[0].lower().startswith("aft")
                     and (not amazon_context or match[0] != match[0].upper())):
                 continue
-            value = match.groupdict().get("model")
-            candidates.append(Hint(maker, name, _model(name, value) if value else "", kind))
+            candidates.append(_hint_from_match(maker, name, kind, match))
     return tuple(dict.fromkeys(candidates))
+
+
+def amazon_friendly_hints(text):
+    """Extract only bounded catalog tokens from an Amazon TXT friendly name."""
+    normalized = _normalize_product_text(text)
+    if not normalized or UNSAFE_FRIENDLY_NAME.search(normalized):
+        return ()
+    matches = []
+    for maker, name, kind, _, search in PRODUCT_RULES:
+        if maker != "Amazon" or name not in AMAZON_FRIENDLY_PRODUCTS:
+            continue
+        for match in search.finditer(normalized):
+            start, end = match.span()
+            if normalized[start - 1:start] == "_" or normalized[end:end + 1] == "_":
+                continue
+            matches.append((start, end, _hint_from_match(maker, name, kind, match)))
+    # Echo is also a prefix of Echo Show. Count independent mentions only.
+    matches.sort(key=lambda item: (item[0], -item[1]))
+    result = []
+    previous_end = 0
+    for start, end, hint in matches:
+        if start >= previous_end:
+            result.append(hint)
+            previous_end = end
+    return tuple(dict.fromkeys(result))
