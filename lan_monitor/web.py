@@ -31,6 +31,7 @@ DEVICE_COLUMNS = (
     ("notes", "備考", 192), ("details", "mDNS・Bonjour詳細", 202), ("actions", "操作", 164),
 )
 SORT_COLUMNS = {key for key, _, _ in DEVICE_COLUMNS[:-2]}
+DEFAULT_DEVICE_SORT = "default"
 TEXT_FILTER_COLUMNS = DEVICE_COLUMNS[2:-2]
 EDIT_LABELS = {"name": "手動登録名称", "location": "設置場所", "purpose": "用途", "notes": "備考"}
 MDNS_FIELD_LABELS = {
@@ -83,8 +84,8 @@ def device_filters(args):
         value = args.get(key, "").strip()[:256]
         if value:
             filters[key] = value
-    sort = args.get("sort", "recent")
-    filters["sort"] = sort if sort in SORT_COLUMNS else "recent"
+    sort = args.get("sort", DEFAULT_DEVICE_SORT)
+    filters["sort"] = sort if sort in SORT_COLUMNS else DEFAULT_DEVICE_SORT
     direction = args.get("direction")
     filters["direction"] = direction if direction in {"asc", "desc"} else (
         "desc" if filters["sort"] in {"recent", "first"} else "asc"
@@ -118,6 +119,8 @@ def filtered_devices(rows, filters, profiles, reported_names):
 
     def key(record):
         row, values = record
+        if sort == DEFAULT_DEVICE_SORT:
+            return row["approved"], -row["online"], tuple(map(ipaddress.IPv4Address, json.loads(row["ips"])))
         if sort == "ip":
             return tuple(map(ipaddress.IPv4Address, json.loads(row["ips"])))
         if sort in {"first", "recent"}:
@@ -128,7 +131,7 @@ def filtered_devices(rows, filters, profiles, reported_names):
 
     # Keep the MAC tie-break stable when the chosen direction changes.
     matches.sort(key=lambda record: record[0]["mac"])
-    return sorted(matches, key=key, reverse=filters["direction"] == "desc")
+    return sorted(matches, key=key, reverse=sort != DEFAULT_DEVICE_SORT and filters["direction"] == "desc")
 
 
 def csv_response(filename, headers, rows):
@@ -280,30 +283,36 @@ def create_app(config, auth=None):
             profiles=profiles, reported_names=reported_names, mdns_field_labels=MDNS_FIELD_LABELS,
         )
 
+    def dashboard_return_url(anchor=None):
+        filters = device_filters(request.args) if request.args else {}
+        return url_for("dashboard", _anchor=anchor, **filters)
+
     @app.route("/devices/<mac>/edit", methods=["GET", "POST"])
     def edit(mac):
         row = store.device(mac)
         if row is None:
             abort(404)
         profile = store.mdns_profile(mac)
+        back_url = dashboard_return_url("devices")
         if request.method == "POST":
             form = {field: request.form.get(field, "").strip() for field in EDIT_FIELDS}
             if any(len(form[field]) > maximum for field, maximum in EDIT_FIELDS.items()):
                 flash("各項目の文字数制限を確認してください。", "error")
                 return render_template(
-                    "edit.html", row=row, form=form, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile,
+                    "edit.html", row=row, form=form, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile, back_url=back_url,
                 ), 400
             store.save_device(mac, **form)
             flash("機器情報を保存しました。", "success")
-            return redirect(url_for("dashboard"), code=303)
-        return render_template("edit.html", row=row, form=row, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile)
+            return redirect(dashboard_return_url(), code=303)
+        return render_template("edit.html", row=row, form=row, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile,
+                               back_url=back_url)
 
     @app.post("/devices/<mac>/<action>")
     def change_approval(mac, action):
         if action not in {"approve", "revoke"} or not store.approval(mac, action == "approve", timestamp()):
             abort(404)
         flash("機器を承認しました。" if action == "approve" else "機器の承認を解除しました。", "success")
-        return redirect(url_for("dashboard"), code=303)
+        return redirect(dashboard_return_url(), code=303)
 
     @app.post("/scan")
     def manual_scan():
@@ -311,7 +320,7 @@ def create_app(config, auth=None):
             flash("スキャンをリクエストしました。監視サービスが順次実行します。", "success")
         else:
             flash("スキャンは実行中または待機中です。", "info")
-        return redirect(url_for("dashboard"), code=303)
+        return redirect(dashboard_return_url(), code=303)
 
     @app.post("/notifications/test")
     def test_notification():
@@ -322,7 +331,7 @@ def create_app(config, auth=None):
             "disabled": ("通知は無効です。監視サービスの設定と稼働状態を確認してください。", "error"),
         }
         flash(*messages[result])
-        return redirect(url_for("dashboard"), code=303)
+        return redirect(dashboard_return_url(), code=303)
 
     @app.get("/history")
     def history():
@@ -344,22 +353,18 @@ def create_app(config, auth=None):
         profiles = store.mdns_profiles()
         reported_names = store.reported_names()
         include_reported = request.method == "POST" and request.form.get("include_reported_name") == "1"
-        headers = ("承認状態", "接続状態", "機器名", "IPアドレス", "MACアドレス")
-        if include_reported:
-            headers += ("機器申告名称",)
-        headers += ("メーカー", "設置場所", "用途", "初回検出（JST）", "最終検出（JST）", "備考")
-
-        selected = filtered_devices(rows, device_filters(request.args), profiles, reported_names)
-
-        def csv_rows():
-            for row, values in selected:
-                record = (values["approval"], values["online"], row["name"], values["ip"], row["mac"])
-                if include_reported:
-                    reported = reported_names.get(row["mac"])
-                    record += (reported["name"] if reported else "",)
-                yield record + (row["vendor"], row["location"], row["purpose"], values["first"], values["recent"], row["notes"])
-
-        return csv_response("home-lan-devices.csv", headers, csv_rows())
+        scope = request.form.get("scope") if request.method == "POST" else request.args.get("scope")
+        filters = device_filters(request.args)
+        if scope == "all":
+            filters = {key: filters[key] for key in ("sort", "direction")}
+        columns = [(key, label) for key, label, _ in DEVICE_COLUMNS[:-2]
+                   if key != "reported_name" or include_reported]
+        selected = filtered_devices(rows, filters, profiles, reported_names)
+        return csv_response(
+            "home-lan-devices-all.csv" if scope == "all" else "home-lan-devices.csv",
+            [label for _, label in columns],
+            ([values[key] for key, _ in columns] for _, values in selected),
+        )
 
     @app.get("/history.csv")
     def history_csv():

@@ -169,26 +169,69 @@ textarea { resize: vertical; }
   box-shadow: 0 6px 20px #17243a18;
 }
 .export-options label { display: flex; align-items: flex-start; gap: .5rem; }
+.export-options .export-scope { display: grid; }
 .export-options input { flex-shrink: 0; }
-.device-table-scroll { overflow: auto; max-height: 65vh; }
-.device-table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: .875rem; }
+.device-table-scroll {
+  overflow: auto;
+  max-height: 65vh;
+  scroll-padding-inline-start: var(--fixed-table-width, 446px);
+  scroll-padding-block-start: var(--table-heading-height, 42px);
+}
+.device-table {
+  --fixed-approval-width: 106px;
+  --fixed-online-width: 116px;
+  width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
+  font-size: .875rem;
+}
 .device-table th, .device-table td {
-  padding: .64rem .7rem;
+  padding: .48rem .6rem;
   text-align: left;
   vertical-align: top;
   overflow-wrap: anywhere;
   border-inline-end: 1px solid var(--line);
   border-block-end: 1px solid var(--line);
 }
-.device-table th { position: sticky; top: 0; z-index: 1; background: #eaf0f8; padding-inline-end: 1.05rem; }
+.device-table th { position: sticky; top: 0; z-index: 2; background: #eaf0f8; padding-inline-end: 1rem; }
 .device-table th[aria-sort] { background: #dfeafb; }
 .device-table th a { color: inherit; }
+.device-table th:nth-child(-n+3) a { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .device-table td:last-child { border-inline-end: 0; }
 .device-table tr:last-child td { border-block-end: 0; }
-.device-table tbody tr:nth-child(even) { background: #f8fafd; }
-.device-table tbody tr:hover { background: #f0f5fc; }
+.device-table .device { --row-bg: var(--surface); }
+.device-table .device:nth-child(even) { --row-bg: #f8fafd; }
+.device-table .device:hover { --row-bg: #f0f5fc; }
+.device-table .device.unapproved { --row-bg: #fff7df; }
+.device-table .device.unapproved:hover { --row-bg: #fff0c7; }
+.device-table .device.offline { color: #566174; }
+.device-table .device td { background: var(--row-bg); }
+.device-table .badge { max-width: 100%; overflow: hidden; white-space: nowrap; }
+.device-table .device td:nth-child(-n+3) { position: sticky; z-index: 1; }
+.device-table th:nth-child(-n+3) { z-index: 3; }
+.device-table :is(th, .device td):nth-child(1) { left: 0; }
+.device-table :is(th, .device td):nth-child(2) { left: var(--fixed-approval-width); }
+.device-table :is(th, .device td):nth-child(3) {
+  left: calc(var(--fixed-approval-width) + var(--fixed-online-width));
+  box-shadow: 3px 0 4px #17243a1c;
+}
 .device-table h3 { font-size: .92rem; }
-.device-table td[data-column="reported_name"] > span, .device-table td[data-column="notes"] > span { white-space: pre-wrap; }
+.device-table .cell-text, .device-table td > h3 {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cell-preview {
+  width: min(32rem, calc(100% - 2rem));
+  max-height: 70vh;
+  padding: 1rem;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+}
+.cell-preview::backdrop { background: #17243a66; }
+.cell-preview p { margin-block: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .column-resize {
   position: absolute;
   inset: 0 0 0 auto;
@@ -263,6 +306,16 @@ textarea { resize: vertical; }
   .device-filters > label:first-of-type,
   .filters .actions { grid-column: 1 / -1; }
   .export-options form { position: static; margin-top: .35rem; }
-  .device-actions .button { min-height: 44px; }
+  .device-actions .button { min-height: 38px; }
+  .device-table { --fixed-approval-width: 76px; --fixed-online-width: 84px; }
+  .device-table col[data-column="approval"] { width: 76px; }
+  .device-table col[data-column="online"] { width: 84px; }
+  .device-table col[data-column="name"] { width: 100px; }
+  .device-table-scroll { scroll-padding-inline-start: var(--fixed-table-width, 260px); }
+  .device-table th, .device-table td { padding-inline-start: .35rem; }
+  .device-table th { padding-inline-end: .85rem; }
+  .device-table .badge { padding-inline: .26rem; font-size: .7rem; }
+  .device-table .badge::before { display: none; }
+  .device-table th:nth-child(-n+3) { font-size: .72rem; }
   .event { gap: .25rem; }
 }

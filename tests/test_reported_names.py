@@ -15,7 +15,7 @@ from lan_monitor.store import Store
 from lan_monitor.web import create_app
 
 from .test_mdns import IP, NEXT_IP, browse, observation
-from .test_monitor import A, B, config_at
+from .test_monitor import A, B, C, config_at
 
 EARLY_NAME = "あさの  １台目のFireTVStick"
 LATE_NAME = "よるの２台目のFireTVStick"
@@ -191,3 +191,44 @@ class ReportedNameTests(unittest.TestCase):
         self.assertEqual(rows[0][5], "機器申告名称")
         self.assertEqual(rows[1][5], EARLY_NAME)
         self.assertEqual(len(rows), 2)
+
+    def test_initial_sort_prioritizes_unapproved_then_online_then_numeric_ip(self):
+        approved = "02:11:22:33:44:55"
+        observations = {
+            A: observation("192.168.3.10"), B: observation("192.168.3.2"),
+            C: observation("192.168.3.3"), approved: observation("192.168.3.1"),
+        }
+        self.store.complete_scan(observations, 1000, True)
+        self.store.approval(approved, True, 1001)
+        del observations[C]
+        for now in (1300, 1600, 1900):
+            self.store.complete_scan(observations, now, True)
+        client = self.client()
+        for path, expected in (("/", [B, A, C, approved]), ("/?sort=ip&direction=asc", [approved, B, C, A])):
+            html = self.request(client, path).get_data(as_text=True)
+            positions = [html.index(f'data-device-mac="{mac}"') for mac in expected]
+            self.assertEqual(positions, sorted(positions))
+        self.assertIn(f'class="device unapproved offline" data-device-mac="{C}"', html)
+        self.assertIn('data-confirm="この機器を承認しますか？"', html)
+        self.assertIn('data-confirm="この機器の承認を解除しますか？"', html)
+
+    def test_csv_matches_table_columns_and_supports_all_and_filtered_scopes(self):
+        self.scan([amazon(IP, "所有者の FireTVStick4KMax"), amazon(NEXT_IP, LATE_NAME)], 1000)
+        self.store.save_device(A, "リビング", "", "", "")
+        client = self.client()
+        filter_query = urlencode({"filter_reported_name": "所有者"})
+        path = "/devices.csv?" + filter_query
+        default = self.request(client, path)
+        filtered = list(csv.DictReader(io.StringIO(default.data.decode("utf-8-sig"))))
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["名称"], "Fire TV Stick（リビング）")
+        self.assertEqual(filtered[0]["推定型式"], "Fire TV Stick 4K Max")
+        self.assertEqual(filtered[0]["機器種別"], "ストリーミング端末")
+        self.assertEqual(filtered[0]["識別確度"], "中")
+        self.assertNotIn("機器申告名称", filtered[0])
+        self.assertNotIn("操作", filtered[0])
+        all_devices = self.request(client, path, method="POST",
+                                   data={"_csrf": "test-csrf", "scope": "all", "include_reported_name": "1"})
+        self.assertIn("home-lan-devices-all.csv", all_devices.headers["Content-Disposition"])
+        exported = list(csv.DictReader(io.StringIO(all_devices.data.decode("utf-8-sig"))))
+        self.assertEqual({row["機器申告名称"] for row in exported}, {"所有者の FireTVStick4KMax", LATE_NAME})
