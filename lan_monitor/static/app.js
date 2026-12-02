@@ -263,6 +263,55 @@ function configureDashboard(table, refresh) {
   });
 }
 
+function copyWithSelection(value, button) {
+  // The dashboard is usually served over plain HTTP on the LAN.
+  const field = document.createElement("textarea");
+  field.className = "copy-buffer";
+  field.value = value;
+  field.readOnly = true;
+  field.tabIndex = -1;
+  document.body.append(field);
+  try {
+    field.focus({preventScroll: true});
+    field.select();
+    field.setSelectionRange(0, value.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    button.focus({preventScroll: true});
+  }
+}
+
+const copyStatus = document.querySelector("[data-copy-status]");
+if (copyStatus) {
+  copyStatus.hidden = false;
+  for (const button of document.querySelectorAll("[data-copy]")) {
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      const text = button.parentElement.querySelector("[data-copy-value]");
+      const value = text.textContent;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(value);
+          copyStatus.textContent = `${button.dataset.copy}をコピーしました。`;
+          return;
+        } catch {
+          // Try the same fallback used on HTTP.
+        }
+      }
+      if (copyWithSelection(value, button)) {
+        copyStatus.textContent = `${button.dataset.copy}をコピーしました。`;
+      } else {
+        const selection = window.getSelection();
+        selection.selectAllChildren(text);
+        copyStatus.textContent = "選択された文字を手動でコピーしてください。";
+      }
+    });
+  }
+}
+
 const table = document.querySelector(".device-table");
 const refresh = document.querySelector("[data-refresh]");
 if (table) {

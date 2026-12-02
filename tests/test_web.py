@@ -1,13 +1,18 @@
 import csv
+import html
 import io
+import json
 import re
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from werkzeug.security import generate_password_hash
 
 from lan_monitor.auth import Auth
+from lan_monitor.mdns import Profile
+from lan_monitor.reported_names import ReportedName
 from lan_monitor.store import Store, timestamp
 from lan_monitor.web import create_app
 
@@ -130,3 +135,77 @@ class WebTests(unittest.TestCase):
         history = list(csv.reader(io.StringIO(response.data.decode("utf-8-sig"))))
         self.assertEqual(history[1][1:3], ["承認", B])
         self.assertEqual(len(history), 2)
+
+    def test_edit_uses_the_same_acquired_values_and_mdns_details_as_dashboard(self):
+        now = timestamp()
+        self.store.approval(A, True, now)
+        self.store.save_device(A, "リビング", "１階", "視聴", "備考")
+        ip = next(iter(observed(A)[A].ips))
+        names = ("tv.local", "streaming.local")
+        self.store.save_mdns_profiles({
+            A: Profile({ip: names}, names, ("_amzn-wplay._tcp",), "Fire TV Stick",
+                       "Amazon", "Fire TV Stick 4K Max", "ストリーミング端末", "高", ("製品識別子",),
+                       ReportedName("１台目 & リビング", "TXT n（_amzn-wplay._tcp）", 3))
+        }, now)
+        with self.store.connection(write=True) as db:
+            raw = json.loads(db.execute("SELECT data FROM mdns_profiles WHERE mac = ?", (A,)).fetchone()["data"])
+            raw["raw_txt"] = "token=credential-fixture"
+            db.execute("UPDATE mdns_profiles SET data = ? WHERE mac = ?", (json.dumps(raw), A))
+        self.login()
+        edit = self.request(f"/devices/{A}/edit").get_data(as_text=True)
+        dashboard = self.request("/").get_data(as_text=True)
+        for value in (ip, A, "オンライン", "承認済み", "Fire TV Stick", "１台目 &amp; リビング", "Amazon",
+                      "Fire TV Stick 4K Max", "ストリーミング端末", "高", "tv.local, streaming.local",
+                      "_amzn-wplay._tcp", "製品識別子", "TXT n（_amzn-wplay._tcp）"):
+            self.assertIn(value, edit)
+            self.assertIn(value, dashboard)
+        self.assertIn("<dt>初回検出日時（JST）</dt>", edit)
+        self.assertIn("<dt>最終検出日時（JST）</dt>", edit)
+        self.assertIn("<dt>機器申告名称の最終取得日時（JST）</dt>", edit)
+        self.assertIn("<dt>mDNS情報の最終取得日時（JST）</dt>", edit)
+        self.assertNotIn("credential-fixture", edit)
+        self.assertLess(edit.index("取得済みの情報"), edit.index("手動登録情報"))
+        self.assertIn('<details class="device-discovery">', edit)
+        copyable = re.findall(r'data-copy="([^"]+)"', edit)
+        self.assertCountEqual(copyable, ["現在のIPアドレス", "MACアドレス", "機器申告名称", "ホスト名"])
+
+    def test_edit_marks_offline_ip_as_last_seen_and_missing_fields_as_unknown(self):
+        for index in range(3):
+            self.store.complete_scan(observed(A), timestamp() + index, False)
+        self.login()
+        edit = self.request(f"/devices/{B}/edit").get_data(as_text=True)
+        self.assertIn("<dt>最終検出IPアドレス</dt>", edit)
+        self.assertNotIn("現在のIPアドレス", edit)
+        self.assertIn(next(iter(observed(B)[B].ips)), edit)
+        self.assertIn("オフライン", edit)
+        for label in ("機器申告名称", "ホスト名", "機器申告名称の取得元", "機器申告名称の最終取得日時（JST）",
+                      "mDNS情報の最終取得日時（JST）"):
+            self.assertRegex(edit, rf"<dt>{re.escape(label)}</dt>\s*<dd[^>]*>\s*<span[^>]*>不明</span>")
+        self.assertCountEqual(re.findall(r'data-copy="([^"]+)"', edit), ["最終検出IPアドレス", "MACアドレス"])
+
+    def test_edit_saves_only_manual_values_and_keeps_list_settings(self):
+        token = self.login()
+        filters = {"sort": "reported_name", "direction": "desc", "approval": "0", "q": "リビング & テレビ",
+                   "filter_model": "4K"}
+        path = f"/devices/{A}/edit?{urlencode(filters)}"
+        edit = self.request(path).get_data(as_text=True)
+        inputs = re.findall(r'<(?:input|textarea)\b[^>]*\bname="([^"]+)"', edit)
+        self.assertEqual(set(inputs), {"_csrf", "name", "location", "purpose", "notes"})
+        cancel = re.search(r'href="([^"]+)">キャンセル</a>', edit)
+        self.assertIsNotNone(cancel)
+        return_url = urlsplit(html.unescape(cancel[1]))
+        self.assertEqual((return_url.path, return_url.fragment), ("/", "devices"))
+        self.assertEqual({key: value[0] for key, value in parse_qs(return_url.query).items()}, filters)
+        before = self.store.device(A)
+        response = self.request(path, "POST", {
+            "_csrf": token, "name": "居間のテレビ", "location": "居間", "purpose": "視聴", "notes": "確認済み",
+            "reported_name": "上書き禁止", "vendor": "変更", "approved": "1", "online": "0", "ips": '["0.0.0.0"]',
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(parse_qs(urlsplit(response.location).query), parse_qs(return_url.query))
+        after = self.store.device(A)
+        self.assertEqual((after["name"], after["location"], after["purpose"], after["notes"]),
+                         ("居間のテレビ", "居間", "視聴", "確認済み"))
+        for field in ("ips", "vendor", "approved", "online"):
+            self.assertEqual(after[field], before[field])
+        self.assertIsNone(self.store.reported_name(A))

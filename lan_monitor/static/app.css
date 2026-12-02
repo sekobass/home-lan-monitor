@@ -258,8 +258,6 @@ textarea { resize: vertical; }
 .badge.warn { background: var(--warn-bg); color: var(--warn-ink); }
 .badge.good { background: var(--good-bg); color: var(--good-ink); }
 .badge.neutral { background: #ebeff5; color: #4b5c72; }
-.device-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem .65rem; }
-.device-details .notes { grid-column: 1 / -1; white-space: pre-wrap; }
 .detail-fields { display: grid; gap: .5rem; margin-top: .65rem; }
 .device-actions { gap: .35rem; }
 .device-actions .button { min-height: 34px; padding-inline: .48rem; font-size: .79rem; }
@@ -270,6 +268,28 @@ textarea { resize: vertical; }
 .form-panel { padding: clamp(1.1rem, 4vw, 2rem); }
 .form-panel h1 { margin-bottom: .8rem; font-size: 1.55rem; }
 .form-panel > p { margin-bottom: .9rem; }
+.device-edit-panel { width: min(100%, 50rem); margin: 1rem auto; }
+.acquired-section h2, .device-edit-manual h2 { margin-bottom: .6rem; }
+.acquired-grid, .device-edit-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem 1.2rem; }
+.device-edit-panel .acquired-field { padding-block: .35rem; border-bottom: 1px solid var(--line); }
+.device-edit-panel .acquired-field dd { min-height: 1.55rem; }
+.device-edit-panel .copyable { display: flex; align-items: center; gap: .5rem; }
+.device-edit-panel [data-copy-value] { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.device-edit-panel .copy-button { flex: none; min-height: 30px; padding: .15rem .5rem; font-size: .76rem; }
+.device-edit-panel .device-discovery {
+  margin-top: .9rem;
+  padding: .65rem .8rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  background: #f8fafd;
+}
+.device-edit-panel .device-discovery .acquired-grid { margin-top: .4rem; }
+.device-edit-manual { border-top: 1px solid var(--line); margin-top: 1.05rem; padding-top: 1rem; }
+.device-edit-form { gap: .75rem 1rem; }
+.device-edit-form :is(.edit-notes, .actions) { grid-column: 1 / -1; }
+.copy-status { margin-top: .5rem; color: var(--muted); font-size: .82rem; }
+.copy-status:empty { margin: 0; }
+.copy-buffer { position: fixed; inset: 0 auto auto 0; opacity: 0; pointer-events: none; }
 .stack { display: grid; gap: .95rem; margin-top: 1rem; }
 .stack > .button { justify-self: start; }
 .flash { border-radius: .5rem; padding: .75rem 1rem; margin-bottom: 1rem; background: #e8effa; }
@@ -295,6 +315,8 @@ textarea { resize: vertical; }
   .header-inner nav a { min-height: 2.6rem; }
   .button { min-height: 44px; }
   .button.header-button { min-height: 36px; }
+  .acquired-grid, .device-edit-form { grid-template-columns: minmax(0, 1fr); }
+  .device-edit-panel .copy-button { min-height: 40px; }
   .page-heading { gap: .75rem; }
   .metrics { gap: .4rem; grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .metric { padding: .65rem .5rem; grid-column: span 2; }

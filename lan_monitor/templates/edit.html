@@ -1,27 +1,47 @@
 {% extends "base.html" %}
+{% from "_device_fields.html" import acquired_field %}
 {% block title %}機器情報の編集 | 自宅LAN監視{% endblock %}
 {% block content %}
-<section class="panel narrow form-panel">
-  <h1>機器情報の編集</h1>
-  <p class="mono muted">{{ row.mac }}</p>
-  <dl class="device-details">
-    <div><dt>自動識別名称</dt><dd>{{ profile.name if profile else '不明' }}</dd></div>
-  </dl>
-  <form method="post" class="stack">
-    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-    {% for field, maximum in fields.items() %}
-    <label>{{ labels[field] }}
-      {% if field == 'notes' %}
-      <textarea name="{{ field }}" maxlength="{{ maximum }}" rows="4">{{ form[field] }}</textarea>
-      {% else %}
-      <input type="text" name="{{ field }}" maxlength="{{ maximum }}" value="{{ form[field] }}">
-      {% endif %}
-    </label>
-    {% endfor %}
-    <div class="actions">
-      <button class="button primary" type="submit">保存</button>
-      <a class="button" href="{{ back_url }}">戻る</a>
-    </div>
-  </form>
+<section class="panel form-panel device-edit-panel" aria-labelledby="edit-title">
+  <h1 id="edit-title">機器情報の編集</h1>
+  <section class="acquired-section" aria-labelledby="acquired-title">
+    <h2 id="acquired-title">取得済みの情報</h2>
+    <dl class="acquired-grid">
+      {{ acquired_field('現在のIPアドレス' if row.online else '最終検出IPアドレス', values.ip, copy=true, mono=true) }}
+      {{ acquired_field('MACアドレス', values.mac, copy=true, mono=true) }}
+      {{ acquired_field('接続状態', values.online, badge='good' if row.online else 'neutral') }}
+      {{ acquired_field('承認状態', values.approval, badge='neutral' if row.approved else 'warn') }}
+      {{ acquired_field('自動識別名称', values.auto_name) }}
+      {{ acquired_field('機器申告名称', values.reported_name, copy=true) }}
+      {{ acquired_field('メーカー', values.maker) }}
+      {{ acquired_field('推定型式', values.model) }}
+      {{ acquired_field('機器種別', values.kind) }}
+      {{ acquired_field('識別確度', values.confidence) }}
+      {{ acquired_field('初回検出日時（JST）', values.first) }}
+      {{ acquired_field('最終検出日時（JST）', values.recent) }}
+    </dl>
+    {% set edit_details = true %}
+    {% include "_device_discovery.html" %}
+    <p class="copy-status" data-copy-status role="status" aria-atomic="true" hidden></p>
+  </section>
+  <section class="device-edit-manual" aria-labelledby="manual-title">
+    <h2 id="manual-title">手動登録情報</h2>
+    <form method="post" class="device-edit-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      {% for field, maximum in fields.items() %}
+      <label{% if field == 'notes' %} class="edit-notes"{% endif %}>{{ labels[field] }}
+        {% if field == 'notes' %}
+        <textarea name="{{ field }}" maxlength="{{ maximum }}" rows="4">{{ form[field] }}</textarea>
+        {% else %}
+        <input type="text" name="{{ field }}" maxlength="{{ maximum }}" value="{{ form[field] }}">
+        {% endif %}
+      </label>
+      {% endfor %}
+      <div class="actions">
+        <button class="button primary" type="submit">保存</button>
+        <a class="button" href="{{ back_url }}">キャンセル</a>
+      </div>
+    </form>
+  </section>
 </section>
 {% endblock %}

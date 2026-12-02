@@ -135,9 +135,11 @@ class ReportedNameTests(unittest.TestCase):
             self.assertNotIn("alice@example.jp", dump)
             # Verify the rendering boundary even if a DBA imports untrusted data.
             db.execute("INSERT INTO device_reported_names VALUES (?, ?, ?, ?, ?)", (A, "<script>alert(1)</script>", "fixture", 3, 1000))
-        html = self.request(self.client()).get_data(as_text=True)
-        self.assertNotIn("<script>alert(1)</script>", html)
-        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        client = self.client()
+        for path in ("/", f"/devices/{A}/edit"):
+            html = self.request(client, path).get_data(as_text=True)
+            self.assertNotIn("<script>alert(1)</script>", html)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
 
     def test_migration_can_run_twice_without_losing_legacy_data(self):
         self.store.complete_scan({A: self.observations[A]}, 1000, True)
