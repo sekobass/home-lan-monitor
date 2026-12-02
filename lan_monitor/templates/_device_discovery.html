@@ -1,0 +1,34 @@
+<details class="device-discovery">
+  <summary>mDNS・Bonjour情報</summary>
+  {% if profile or reported %}
+  {% if reported %}
+  <dl class="detail-fields">
+    <div><dt>名称の取得元</dt><dd>{{ reported.source }}</dd></div>
+    <div><dt>名称の最終取得（JST）</dt><dd>{{ reported.observed_at|datetime }}</dd></div>
+  </dl>
+  {% endif %}
+  {% if profile %}
+  <dl class="detail-fields">
+    <div><dt>ホスト名</dt><dd>{{ profile.hostnames|join(", ") }}</dd></div>
+    {% if profile.maker != '不明' and row.vendor != '不明' and profile.maker != row.vendor %}
+    <div><dt>MAC メーカー情報</dt><dd>{{ row.vendor }}</dd></div>
+    {% endif %}
+    <div><dt>取得時IP</dt><dd class="mono">{{ profile.addresses|join(", ") }}</dd></div>
+    <div><dt>最終取得（JST）</dt><dd>{{ profile.observed_at|datetime }}</dd></div>
+    <div class="notes"><dt>検出サービス</dt><dd class="mono">{{ profile.services|join(", ") or "不明" }}</dd></div>
+    <div class="notes"><dt>識別根拠</dt><dd>{{ profile.evidence|join("、") }}</dd></div>
+    {% if profile.latest_evidence and profile.latest_evidence != profile.evidence %}
+    <div class="notes"><dt>今回の取得根拠</dt><dd>{{ profile.latest_evidence|join("、") }}</dd></div>
+    {% endif %}
+    {% for field, label in mdns_field_labels.items() %}
+    {% set source = profile.get('field_sources', {}).get(field) %}
+    {% if source and source.at < profile.observed_at %}
+    <div><dt>保持中の{{ label }}（JST）</dt><dd>{{ source.at|datetime }}</dd></div>
+    {% endif %}
+    {% endfor %}
+  </dl>
+  {% endif %}
+  {% else %}
+  <p class="muted">mDNS 情報は未取得です。</p>
+  {% endif %}
+</details>

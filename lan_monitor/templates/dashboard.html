@@ -3,27 +3,27 @@
 {% block content %}
 <div class="page-heading">
   <h1>ダッシュボード</h1>
-  <div class="actions">
-    <form method="post" action="{{ url_for('test_notification') }}">
+  <div class="actions" data-dashboard-region="scan-actions">
+    <form method="post" action="{{ url_for('test_notification', **filters) }}">
       <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
       <button class="button" type="submit"{% if not status.notifications_enabled %} disabled{% endif %}>ntfyテスト通知</button>
     </form>
-    <form method="post" action="{{ url_for('manual_scan') }}">
+    <form method="post" action="{{ url_for('manual_scan', **filters) }}">
       <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
       <button class="button primary" type="submit"{% if status.started_at is not none or status.scan_requested %} disabled{% endif %}>手動スキャン</button>
     </form>
   </div>
 </div>
-<div class="metrics" aria-label="機器の集計">
+<div class="metrics" aria-label="機器の集計" data-dashboard-region="metrics">
   <div class="metric"><span>登録機器</span><strong>{{ total }}</strong></div>
-  <a class="metric{% if total > approved %} attention{% endif %}" href="{{ url_for('dashboard', approval='0', _anchor='devices') }}">
+  <a class="metric{% if total > approved %} attention{% endif %}" href="{{ url_for('dashboard', approval='0', sort=filters.sort, direction=filters.direction, _anchor='devices') }}">
     <span>未確認</span><strong>{{ total - approved }}</strong>
   </a>
   <div class="metric"><span>承認済み</span><strong>{{ approved }}</strong></div>
   <div class="metric"><span>オンライン</span><strong>{{ online }}</strong></div>
   <div class="metric"><span>オフライン</span><strong>{{ total - online }}</strong></div>
 </div>
-<section class="panel status-panel" aria-labelledby="monitor-title">
+<section class="panel status-panel" aria-labelledby="monitor-title" data-dashboard-region="monitor">
   <div class="section-heading">
     <h2 id="monitor-title">監視状況</h2>
     <span class="badge {{ 'good' if running else 'neutral' }}">{{ '稼働中' if running else '停止・応答なし' }}</span>
@@ -48,98 +48,109 @@
 </section>
 <section id="devices" aria-labelledby="devices-title">
   <div class="section-heading">
-    <h2 id="devices-title">機器一覧 <span class="count">{{ rows|length }}件</span></h2>
+    <h2 id="devices-title">機器一覧 <span class="count" data-dashboard-region="count">{{ rows|length }}件</span></h2>
     <div class="actions">
       <label class="refresh" hidden><input type="checkbox" data-refresh checked> 自動更新</label>
-      <a class="button" href="{{ url_for('devices_csv', q=request.args.get('q', ''), approval=request.args.get('approval', ''), online=request.args.get('online', ''), sort=request.args.get('sort', 'recent')) }}">機器CSV</a>
+      <button class="button" type="button" data-reset-widths hidden>列幅を初期化</button>
+      <button class="button" type="button" data-reset-display="{{ url_for('dashboard', table_defaults='1', _anchor='devices') }}" hidden>表示設定を初期化</button>
+      <a class="button" href="{{ url_for('devices_csv', **filters) }}">絞り込み結果CSV</a>
+      <details class="export-options">
+        <summary class="button">CSV出力設定</summary>
+        <form method="post" action="{{ url_for('devices_csv', **filters) }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <label class="export-scope">出力範囲<select name="scope"><option value="filtered">絞り込み結果</option><option value="all">全件</option></select></label>
+          <label><input type="checkbox" name="include_reported_name" value="1">機器申告名称を含める（個人情報を含む場合があります）</label>
+          <button class="button" type="submit">選択した項目でCSV出力</button>
+        </form>
+      </details>
     </div>
   </div>
-  <form class="panel filters" method="get" action="{{ url_for('dashboard', _anchor='devices') }}">
-    <label>検索<input type="search" name="q" placeholder="機器名、IP、MACなど" value="{{ request.args.get('q', '') }}" maxlength="200"></label>
+  <form class="panel filters device-filters" method="get" action="{{ url_for('dashboard', _anchor='devices') }}">
+    <input type="hidden" name="sort" value="{{ filters.sort }}">
+    <input type="hidden" name="direction" value="{{ filters.direction }}">
+    <label>検索<input type="search" name="q" placeholder="名称、IP、MACなど" value="{{ filters.get('q', '') }}" maxlength="256"></label>
     <label>承認状態
       <select name="approval">
         {% for value, label in [('', 'すべて'), ('0', '未確認'), ('1', '承認済み')] %}
-        <option value="{{ value }}"{% if request.args.get('approval', '') == value %} selected{% endif %}>{{ label }}</option>
+        <option value="{{ value }}"{% if filters.get('approval', '') == value %} selected{% endif %}>{{ label }}</option>
         {% endfor %}
       </select>
     </label>
     <label>接続状態
       <select name="online">
         {% for value, label in [('', 'すべて'), ('1', 'オンライン'), ('0', 'オフライン')] %}
-        <option value="{{ value }}"{% if request.args.get('online', '') == value %} selected{% endif %}>{{ label }}</option>
+        <option value="{{ value }}"{% if filters.get('online', '') == value %} selected{% endif %}>{{ label }}</option>
         {% endfor %}
       </select>
     </label>
-    <label>並べ替え
-      <select name="sort">
-        {% for value, label in sort_labels.items() %}
-        <option value="{{ value }}"{% if request.args.get('sort', 'recent') == value %} selected{% endif %}>{{ label }}</option>
+    <div class="actions"><button class="button primary" type="submit">適用</button><a class="button" href="{{ url_for('dashboard', sort=filters.sort, direction=filters.direction, _anchor='devices') }}">解除</a></div>
+    <details class="column-filters"{% if column_filters_active %} open{% endif %}>
+      <summary>列フィルター</summary>
+      <div class="column-filter-fields">
+        {% for key, label, width in text_filter_columns %}
+        <label>{{ label }}<input type="search" name="filter_{{ key }}" value="{{ filters.get('filter_' ~ key, '') }}" maxlength="256" aria-label="{{ label }}のフィルター"></label>
         {% endfor %}
-      </select>
-    </label>
-    <div class="actions"><button class="button primary" type="submit">適用</button><a class="button" href="{{ url_for('dashboard', _anchor='devices') }}">解除</a></div>
+      </div>
+      <button class="button" type="submit">列フィルターを適用</button>
+    </details>
   </form>
-  <div class="device-grid">
-    {% for row in rows %}
-    {% set profile = profiles.get(row.mac) %}
-    <article class="panel device">
-      <div class="device-heading">
-        <div class="badges">
-          <span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ '承認済み' if row.approved else '未確認' }}</span>
-          <span class="badge {{ 'good' if row.online else 'neutral' }}">{{ 'オンライン' if row.online else 'オフライン' }}</span>
-        </div>
-        <h3>{{ visible_name(row, profiles) or '名称未設定' }}</h3>
-      </div>
-      <dl class="device-details">
-        <div><dt>IPアドレス</dt><dd class="mono">{{ row.ips|ips }}</dd></div>
-        <div><dt>MACアドレス</dt><dd class="mono">{{ row.mac }}</dd></div>
-        <div><dt>メーカー</dt><dd>{{ profile.maker if profile and profile.maker != '不明' else row.vendor }}</dd></div>
-        <div><dt>推定型式</dt><dd>{{ profile.model if profile else '不明' }}</dd></div>
-        <div><dt>機器種別</dt><dd>{{ profile.kind if profile else '不明' }}</dd></div>
-        <div><dt>自動識別の確度</dt><dd>{{ profile.confidence if profile else '不明' }}</dd></div>
-        <div><dt>設置場所</dt><dd>{{ row.location or '—' }}</dd></div>
-        <div><dt>用途</dt><dd>{{ row.purpose or '—' }}</dd></div>
-        <div><dt>初回検出（JST）</dt><dd>{{ row.first_seen|datetime }}</dd></div>
-        <div><dt>最終検出（JST）</dt><dd>{{ row.last_seen|datetime }}</dd></div>
-        {% if row.notes %}<div class="notes"><dt>備考</dt><dd>{{ row.notes }}</dd></div>{% endif %}
-      </dl>
-      <details class="device-discovery">
-        <summary>mDNS・Bonjour情報</summary>
-        {% if profile %}
-        <dl class="device-details">
-          <div><dt>ホスト名</dt><dd>{{ profile.hostnames|join(", ") }}</dd></div>
-          {% if profile.maker != '不明' and row.vendor != '不明' and profile.maker != row.vendor %}
-          <div><dt>MAC メーカー情報</dt><dd>{{ row.vendor }}</dd></div>
-          {% endif %}
-          <div><dt>取得時IP</dt><dd class="mono">{{ profile.addresses|join(", ") }}</dd></div>
-          <div><dt>最終取得（JST）</dt><dd>{{ profile.observed_at|datetime }}</dd></div>
-          <div class="notes"><dt>検出サービス</dt><dd class="mono">{{ profile.services|join(", ") or "不明" }}</dd></div>
-          <div class="notes"><dt>識別根拠</dt><dd>{{ profile.evidence|join("、") }}</dd></div>
-          {% if profile.latest_evidence and profile.latest_evidence != profile.evidence %}
-          <div class="notes"><dt>今回の取得根拠</dt><dd>{{ profile.latest_evidence|join("、") }}</dd></div>
-          {% endif %}
-          {% for field, label in mdns_field_labels.items() %}
-          {% set source = profile.get('field_sources', {}).get(field) %}
-          {% if source and source.at < profile.observed_at %}
-          <div><dt>保持中の{{ label }}（JST）</dt><dd>{{ source.at|datetime }}</dd></div>
-          {% endif %}
+  <div class="panel device-table-scroll" role="region" aria-label="機器一覧テーブル" aria-describedby="device-table-note" tabindex="0">
+    <table class="device-table">
+      <colgroup>
+        {% for key, label, width in columns %}<col data-column="{{ key }}" width="{{ width }}">{% endfor %}
+      </colgroup>
+      <thead>
+        <tr>
+          {% for key, label, width in columns %}
+          <th scope="col" data-column-heading="{{ key }}"{% if filters.sort == key %} aria-sort="{{ 'ascending' if filters.direction == 'asc' else 'descending' }}"{% endif %} title="{{ label }}">
+            {% if key in sort_links %}
+            <a href="{{ sort_links[key] }}">{{ label }}{% if filters.sort == key %}<span aria-hidden="true"> {{ '▲' if filters.direction == 'asc' else '▼' }}</span>{% endif %}</a>
+            {% else %}{{ label }}{% endif %}
+            <button type="button" class="column-resize" data-resize-column="{{ key }}" aria-label="{{ label }}の列幅変更" title="ドラッグ、または左右の矢印キーで列幅を変更" hidden></button>
+          </th>
           {% endfor %}
-        </dl>
+        </tr>
+      </thead>
+      <tbody data-dashboard-region="rows">
+        {% for row, values in rows %}
+        {% set profile = profiles.get(row.mac) %}
+        {% set reported = reported_names.get(row.mac) %}
+        <tr class="device{% if not row.approved %} unapproved{% endif %}{% if not row.online %} offline{% endif %}" data-device-mac="{{ row.mac }}">
+          {% for key, label, width in columns %}
+          <td data-column="{{ key }}"{% if key in values %} title="{{ values[key] }}"{% endif %}>
+            {% if key == 'approval' %}
+            <span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ values[key] }}</span>
+            {% elif key == 'online' %}
+            <span class="badge {{ 'good' if row.online else 'neutral' }}">{{ values[key] }}</span>
+            {% elif key == 'name' %}
+            <h3>{{ values[key] }}</h3>
+            {% elif key == 'details' %}
+            {% include "_device_discovery.html" %}
+            {% elif key == 'actions' %}
+            <div class="actions device-actions">
+              <a class="button" href="{{ url_for('edit', mac=row.mac, **filters) }}">編集</a>
+              <form method="post" action="{{ url_for('change_approval', mac=row.mac, action='revoke' if row.approved else 'approve', **filters) }}" data-confirm="{{ 'この機器の承認を解除しますか？' if row.approved else 'この機器を承認しますか？' }}">
+                <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+                <button class="button {{ 'danger' if row.approved else 'primary' }}" type="submit">{{ '承認解除' if row.approved else '承認する' }}</button>
+              </form>
+            </div>
+            {% else %}
+            <span class="cell-text{% if key in ['ip', 'mac'] %} mono{% endif %}">{{ values[key] }}</span>
+            {% endif %}
+          </td>
+          {% endfor %}
+        </tr>
         {% else %}
-        <p class="muted">mDNS 情報は未取得です。</p>
-        {% endif %}
-      </details>
-      <div class="device-actions actions">
-        <a class="button" href="{{ url_for('edit', mac=row.mac) }}">編集</a>
-        <form method="post" action="{{ url_for('change_approval', mac=row.mac, action='revoke' if row.approved else 'approve') }}"{% if row.approved %} data-confirm="この機器の承認を解除しますか？"{% endif %}>
-          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-          <button class="button {{ 'danger' if row.approved else 'primary' }}" type="submit">{{ '承認解除' if row.approved else '承認する' }}</button>
-        </form>
-      </div>
-    </article>
-    {% else %}
-    <p class="panel empty">{{ '条件に一致する機器がありません。' if total else '機器はまだ登録されていません。初回スキャン後に表示されます。' }}</p>
-    {% endfor %}
+        <tr><td colspan="{{ columns|length }}" class="empty">{{ '条件に一致する機器がありません。' if total else '機器はまだ登録されていません。初回スキャン後に表示されます。' }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
   </div>
+  <dialog class="cell-preview" aria-labelledby="cell-preview-title">
+    <h3 id="cell-preview-title">セルの内容</h3>
+    <p data-cell-preview-value></p>
+    <form method="dialog"><button class="button" type="submit">閉じる</button></form>
+  </dialog>
+  <p id="device-table-note" class="table-note muted">一覧を左右にスクロールすると、残りの列を表示できます。機器申告名称は機器の真正性や安全性を保証するものではありません。</p>
 </section>
 {% endblock %}

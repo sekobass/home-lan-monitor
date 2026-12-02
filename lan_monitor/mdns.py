@@ -6,10 +6,11 @@ import re
 import select
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .config import INTERFACE
 from .products import Hint, amazon_friendly_hints, manufacturer, product_hints, specific_names
+from .reported_names import ReportedName, preferred_name, service_names, txt_name_key
 from .scanner import UNKNOWN
 
 BROWSE = ("/usr/bin/avahi-browse", "-aprtk", "-d", "local")
@@ -56,6 +57,7 @@ class Service:
     name_hints: tuple[Hint, ...]
     explicit_name: bool
     txt_hints: tuple[tuple[str, Hint, int], ...]
+    reported_names: tuple[ReportedName, ...] = field(repr=False)
 
 
 @dataclass
@@ -69,6 +71,7 @@ class Profile:
     kind: str
     confidence: str
     evidence: tuple[str, ...]
+    reported_name: ReportedName | None = field(default=None, repr=False)
 
 
 def _command(argv, deadline):
@@ -117,17 +120,22 @@ def _hostname(value):
     return ""
 
 
-def _txt_hints(text, service):
-    result = set()
-    amazon = service.startswith("_amzn-")
+def _txt_fields(text, service):
+    name_key = txt_name_key(service)
     offset = 0
     while match := TXT_ENTRY.match(text, offset):
         offset = match.end()
         key, separator, value = match[1].partition("=")
         key = key.lower()
-        if not separator or len(value) > 640 or (key not in PRODUCT_KEYS and not (amazon and key == "n")):
-            continue
-        value = _avahi_text(value).strip()
+        if separator and len(value) <= 1024 and (key in PRODUCT_KEYS or key == name_key):
+            yield key, _avahi_text(value)
+
+
+def _txt_hints(fields, service):
+    result = set()
+    amazon = service.startswith("_amzn-")
+    for key, value in fields:
+        value = value.strip()
         if key in {"manufacturer", "vendor"}:
             maker = manufacturer(value)
             if maker:
@@ -138,7 +146,7 @@ def _txt_hints(text, service):
             # field. Only attempt partial matching on this selected TXT key.
             result.update((FRIENDLY_NAME_SOURCE, hint, 2 if exact else 1)
                           for hint in exact or amazon_friendly_hints(value))
-        else:
+        elif key in PRODUCT_KEYS:
             for hint in product_hints(value, exact=True, amazon_context=amazon):
                 result.add(("TXTの製品情報", hint, 3))
     return tuple(sorted(result, key=lambda entry: (entry[0], entry[1].maker, entry[1].name, entry[1].model, entry[2])))
@@ -167,7 +175,9 @@ def parse_browse(output):
         amazon = service.startswith("_amzn-")
         exact = product_hints(label, exact=True, amazon_context=amazon)
         names = exact or product_hints(label, amazon_context=amazon)
-        yield Service(interface, ip, host, service, names, bool(exact), _txt_hints(txt, service))
+        fields = tuple(_txt_fields(txt, service))
+        yield Service(interface, ip, host, service, names, bool(exact), _txt_hints(fields, service),
+                      service_names(service, label, fields))
 
 
 def _profile(records, addresses, mac, vendor):
@@ -244,7 +254,8 @@ def _profile(records, addresses, mac, vendor):
         confidence = UNKNOWN
     if not evidence and not feature_evidence:
         evidence.append("製品を特定できる情報なし")
-    return Profile(addresses, hostnames, services, name, maker, model, kind, confidence, tuple(evidence + feature_evidence))
+    return Profile(addresses, hostnames, services, name, maker, model, kind, confidence, tuple(evidence + feature_evidence),
+                   preferred_name(records, hostnames))
 
 
 def discover(config, observations, owners, ignored, new_macs, now):
