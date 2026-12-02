@@ -21,6 +21,8 @@ class Config:
     timeout: int
     host: ipaddress.IPv4Address
     port: int
+    mdns_enabled: bool = True
+    mdns_timeout: int = 8
 
     @classmethod
     def load(cls, path):
@@ -34,6 +36,8 @@ class Config:
         interface = monitor.get("interface", "")
         interval = monitor.get("interval_seconds", 300)
         timeout = monitor.get("timeout_seconds", 60)
+        mdns_enabled = monitor.get("mdns_enabled", True)
+        mdns_timeout = monitor.get("mdns_timeout_seconds", 8)
         port = web.get("port", 8081)
         if (
             not any(network.subnet_of(block) for block in (
@@ -49,13 +53,15 @@ class Config:
             or (interface and not INTERFACE.fullmatch(interface))
             or type(interval) is not int or not 5 <= interval <= 86400
             or type(timeout) is not int or not 1 <= timeout <= 300
+            or type(mdns_enabled) is not bool
+            or type(mdns_timeout) is not int or not 1 <= mdns_timeout <= 15
             or type(port) is not int or not 1024 <= port <= 65535
         ):
             raise ValueError("監視ネットワーク、Webアドレス、ポート、または間隔の設定が無効です")
         return cls(
             path.parent / data["storage"]["database"],
             path.parent / web["auth_file"],
-            network, interface, interval, timeout, host, port,
+            network, interface, interval, timeout, host, port, mdns_enabled, mdns_timeout,
         )
 
 

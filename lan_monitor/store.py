@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import time
 from contextlib import contextmanager
+from dataclasses import asdict
 
 from .scanner import UNKNOWN
 
@@ -68,6 +69,23 @@ CREATE TABLE IF NOT EXISTS login_throttle (
     failures INTEGER NOT NULL
 );
 """
+
+MDNS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS mdns_profiles (
+    mac TEXT PRIMARY KEY REFERENCES devices(mac),
+    data TEXT NOT NULL,
+    observed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mdns_ipv4_owners (
+    ip TEXT PRIMARY KEY,
+    mac TEXT REFERENCES devices(mac),
+    blocked_until INTEGER NOT NULL,
+    known_hosts TEXT NOT NULL
+);
+"""
+
+# Wait beyond the usual 120-second mDNS address-record TTL after IP reuse.
+MDNS_REASSIGN_DELAY = 300
 
 EVENT_LABELS = {
     "new": "新規機器検出",
@@ -136,7 +154,7 @@ class Store:
                         mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
                         if mode != "wal":
                             raise RuntimeError("SQLite WAL を有効化できません")
-                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + MDNS_SCHEMA + "\nCOMMIT;")
                 return
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) or attempt == 5:
@@ -212,6 +230,7 @@ class Store:
             status = db.execute("SELECT initialized FROM monitor_status WHERE id = 1").fetchone()
             initial = not status["initialized"]
             devices = {row["mac"]: row for row in db.execute("SELECT * FROM devices")}
+            previous_devices = devices.copy()
             for mac, observation in observations.items():
                 ips = ip_set(observation.ips)
                 old = devices.pop(mac, None)
@@ -253,6 +272,77 @@ class Store:
                    started_at = NULL, scan_error = NULL WHERE id = 1""",
                 (now, now),
             )
+            return self._track_mdns_ips(db, observations, previous_devices, now)
+
+    @staticmethod
+    def _track_mdns_ips(db, observations, previous_devices, now):
+        """Use only unique current ARP owners and retain reuse protection across restarts."""
+        current = {}
+        for mac, observation in observations.items():
+            for ip in observation.ips:
+                current[ip] = mac if ip not in current else None
+        prior = {row["ip"]: row for row in db.execute("SELECT * FROM mdns_ipv4_owners")}
+        # On the first scan after an upgrade, seed from the most recent legacy
+        # observations. Ties with different MACs count as an ambiguous owner.
+        legacy = {}
+        if current.keys() - prior.keys():
+            for mac, device in previous_devices.items():
+                seen = device["last_seen"]
+                for ip in json.loads(device["ips"]):
+                    if ip not in current or ip in prior:
+                        continue
+                    if ip not in legacy or legacy[ip][0] < seen:
+                        legacy[ip] = (seen, mac)
+                    elif legacy[ip][0] == seen:
+                        legacy[ip] = (seen, None)
+        eligible = {}
+        ignored = {}
+        for ip, mac in current.items():
+            old = prior.get(ip)
+            old_mac = old["mac"] if old else legacy.get(ip, (0, None))[1]
+            until = old["blocked_until"] if old else 0
+            known_hosts = json.loads(old["known_hosts"]) if old else {}
+            if (old or ip in legacy) and old_mac != mac:
+                until = now + MDNS_REASSIGN_DELAY
+            if not old or old_mac != mac:
+                db.execute(
+                    """INSERT INTO mdns_ipv4_owners (ip, mac, blocked_until, known_hosts) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(ip) DO UPDATE SET mac = excluded.mac, blocked_until = excluded.blocked_until""",
+                    (ip, mac, until, "{}"),
+                )
+            if mac is not None and now >= until:
+                eligible[ip] = mac
+                ignored[ip] = {host for host, owner in known_hosts.items() if owner != mac}
+        return eligible, ignored, observations.keys() - previous_devices.keys()
+
+    def save_mdns_profiles(self, profiles, now):
+        with self.connection(write=True) as db:
+            db.executemany(
+                """INSERT INTO mdns_profiles (mac, data, observed_at) VALUES (?, ?, ?)
+                   ON CONFLICT(mac) DO UPDATE SET data = excluded.data, observed_at = excluded.observed_at""",
+                ((mac, json.dumps(asdict(profile), ensure_ascii=False), now) for mac, profile in profiles.items()),
+            )
+            for mac, profile in profiles.items():
+                for ip, hosts in profile.addresses.items():
+                    owner = db.execute("SELECT known_hosts FROM mdns_ipv4_owners WHERE ip = ? AND mac = ?", (ip, mac)).fetchone()
+                    if owner is None:
+                        continue
+                    known_hosts = json.loads(owner["known_hosts"])
+                    additions = {host: mac for host in hosts if host not in known_hosts}
+                    if additions:
+                        # Bound retained hostnames on an address with frequent reuse.
+                        known_hosts.update(additions)
+                        db.execute(
+                            "UPDATE mdns_ipv4_owners SET known_hosts = ? WHERE ip = ?",
+                            (json.dumps(dict(list(known_hosts.items())[-64:])), ip),
+                        )
+
+    def mdns_profiles(self):
+        with self.connection() as db:
+            return {
+                row["mac"]: {**json.loads(row["data"]), "observed_at": row["observed_at"]}
+                for row in db.execute("SELECT * FROM mdns_profiles")
+            }
 
     def fail_scan(self, now, detail):
         with self.connection(write=True) as db:

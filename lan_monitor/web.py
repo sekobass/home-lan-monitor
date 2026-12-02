@@ -16,6 +16,7 @@ from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
 from .auth import Auth
+from .scanner import UNKNOWN
 from .store import EVENT_LABELS, Store, timestamp
 
 JAPAN = ZoneInfo("Asia/Tokyo")
@@ -38,7 +39,12 @@ def display_ips(value):
     return ", ".join(json.loads(value)) if value else "—"
 
 
-def filtered_devices(rows, args):
+def visible_name(row, profiles):
+    auto_name = profiles.get(row["mac"], {}).get("name", UNKNOWN)
+    return row["name"] or (auto_name if auto_name != UNKNOWN else "")
+
+
+def filtered_devices(rows, args, profiles):
     approval = args.get("approval", "")
     online = args.get("online", "")
     sort = args.get("sort", "recent")
@@ -49,15 +55,20 @@ def filtered_devices(rows, args):
             continue
         if online in {"0", "1"} and row["online"] != int(online):
             continue
-        if query and not any(
-            query in row[field].casefold() for field in (*EDIT_FIELDS, "mac", "ips", "vendor")
-        ):
-            continue
+        if query:
+            profile = profiles.get(row["mac"], {})
+            values = (
+                *(row[field] for field in (*EDIT_FIELDS, "mac", "ips", "vendor")),
+                profile.get("name", ""), profile.get("maker", ""), profile.get("model", ""),
+                *profile.get("hostnames", ()), *profile.get("services", ()),
+            )
+            if not any(query in value.casefold() for value in values):
+                continue
         matches.append(row)
     key = {
         "recent": lambda row: -row["last_seen"],
         "first": lambda row: -row["first_seen"],
-        "name": lambda row: row["name"].casefold(),
+        "name": lambda row: visible_name(row, profiles).casefold(),
         "ip": lambda row: tuple(map(ipaddress.IPv4Address, json.loads(row["ips"]))),
         "mac": lambda row: row["mac"],
     }.get(sort, lambda row: -row["last_seen"])
@@ -190,14 +201,16 @@ def create_app(config, auth=None):
     @app.get("/")
     def dashboard():
         status, rows = store.dashboard()
+        profiles = store.mdns_profiles()
         online = sum(row["online"] for row in rows)
         approved = sum(row["approved"] for row in rows)
         now = timestamp()
         heartbeat = status["heartbeat"]
         running = heartbeat is not None and 0 <= now - heartbeat <= config.timeout + 35
         return render_template(
-            "dashboard.html", status=status, running=running, rows=filtered_devices(rows, request.args),
+            "dashboard.html", status=status, running=running, rows=filtered_devices(rows, request.args, profiles),
             total=len(rows), online=online, approved=approved, sort_labels=SORT_LABELS,
+            profiles=profiles, visible_name=visible_name,
         )
 
     @app.route("/devices/<mac>/edit", methods=["GET", "POST"])
@@ -260,6 +273,7 @@ def create_app(config, auth=None):
     @app.get("/devices.csv")
     def devices_csv():
         _, rows = store.dashboard()
+        profiles = store.mdns_profiles()
         return csv_response(
             "home-lan-devices.csv",
             ("承認状態", "接続状態", "機器名", "IPアドレス", "MACアドレス", "メーカー", "設置場所", "用途",
@@ -268,7 +282,7 @@ def create_app(config, auth=None):
                 ("承認済み" if row["approved"] else "未確認", "オンライン" if row["online"] else "オフライン",
                  row["name"], display_ips(row["ips"]), row["mac"], row["vendor"], row["location"], row["purpose"],
                  display_time(row["first_seen"]), display_time(row["last_seen"]), row["notes"])
-                for row in filtered_devices(rows, request.args)
+                for row in filtered_devices(rows, request.args, profiles)
             ),
         )
 

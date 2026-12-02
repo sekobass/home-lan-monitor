@@ -5,6 +5,8 @@ network = "192.168.3.0/24"
 interface = ""
 interval_seconds = 300
 timeout_seconds = 60
+mdns_enabled = true
+mdns_timeout_seconds = 8
 
 [web]
 host = "192.168.3.55"

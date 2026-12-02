@@ -37,22 +37,45 @@ done
 if [[ ! -e "$config" ]]; then
     config="$repo/config.example.toml"
 fi
-port=$(PYTHONPATH="$repo" /usr/bin/python3 -B -c 'import sys; from lan_monitor.config import Config; print(Config.load(sys.argv[1]).port)' "$config")
+install_config=$(PYTHONPATH="$repo" /usr/bin/python3 -B -c '
+import sys
+from lan_monitor.config import Config
+config = Config.load(sys.argv[1])
+print(config.port, int(config.mdns_enabled))
+' "$config")
+read -r port mdns_enabled <<< "$install_config"
 listeners=$(ss -H -ltn "sport = :$port")
 if [[ -n "$listeners" ]]; then
     echo "TCP $port は使用中です。既存サービスを起動したまま README のポート変更手順を参照してください。" >&2
     exit 1
 fi
 
+is_installed() {
+    [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null) == 'install ok installed' ]]
+}
 missing_packages=()
 for package in arp-scan python3-venv; do
-    if [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null) != 'install ok installed' ]]; then
+    if ! is_installed "$package"; then
         missing_packages+=("$package")
     fi
 done
 if (( ${#missing_packages[@]} )); then
     apt-get update
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends "${missing_packages[@]}"
+fi
+if [[ "$mdns_enabled" == 1 ]]; then
+    missing_avahi=()
+    for package in avahi-utils avahi-daemon; do
+        if ! is_installed "$package"; then
+            missing_avahi+=("$package")
+        fi
+    done
+    if (( ${#missing_avahi[@]} )); then
+        if ! { (( ${#missing_packages[@]} )) || apt-get update; } ||
+            ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends "${missing_avahi[@]}"; then
+            echo 'Avahi をインストールできません。mDNS 自動識別を利用できない場合も、ARP 監視は継続できます。' >&2
+        fi
+    fi
 fi
 
 for group in home-lan-scan home-lan-web home-lan-data; do

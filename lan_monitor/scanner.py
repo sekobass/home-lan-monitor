@@ -31,6 +31,7 @@ def normalize_mac(value):
 class Observation:
     ips: set[str] = field(default_factory=set)
     vendor: str = UNKNOWN
+    interfaces: dict[str, set[str]] = field(default_factory=dict)
 
 
 def parse_scan(output, network):
@@ -129,6 +130,11 @@ def scan(config):
                 break
     output = _run([*command, str(config.network)], config.timeout, "arp-scan", allow_vendor_warnings=True)
     observations = parse_scan(output, config.network)
-    for _, local_mac, local_ips in candidates:
-        observations.setdefault(local_mac, Observation()).ips.update(local_ips)
+    for observation in observations.values():
+        observation.interfaces.update({ip: {name} for ip in observation.ips})
+    for local_interface, local_mac, local_ips in candidates:
+        observation = observations.setdefault(local_mac, Observation())
+        observation.ips.update(local_ips)
+        for ip in local_ips:
+            observation.interfaces.setdefault(ip, set()).add(local_interface)
     return observations

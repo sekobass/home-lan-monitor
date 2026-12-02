@@ -16,6 +16,7 @@ from playwright.sync_api import expect, sync_playwright
 from werkzeug.security import generate_password_hash
 
 from lan_monitor.config import Config
+from lan_monitor.mdns import Profile
 from lan_monitor.scanner import Observation
 from lan_monitor.store import Store, timestamp
 
@@ -56,6 +57,12 @@ database = "monitor.sqlite3"
             A: Observation({"192.168.3.10", "192.168.3.11"}, "Example Devices"),
             B: observed(B)[B],
         }, now - delta, True)
+    store.save_mdns_profiles({
+        A: Profile(
+            {"192.168.3.10": ("ipad.local",)}, ("ipad.local",), ("_companion-link._tcp",),
+            "iPad", "Apple", "不明", "タブレット", "中", ("ホスト名からAppleを推定",),
+        )
+    }, now - 7)
     notice = store.due_notification(now)
     store.finish_notification(notice, now - 6)
     return path
@@ -93,6 +100,13 @@ def check_page(browser, options, base_url, profile, screenshots):
         ) == (3 if profile == "desktop" else 1)
         if screenshots:
             page.screenshot(path=str(screenshots / f"{profile}.png"), full_page=True)
+        identified = page.locator(".device").filter(has=page.get_by_role("heading", name="スマートフォン"))
+        expect(identified.get_by_text("ipad.local", exact=True)).to_be_hidden()
+        identified.get_by_text("mDNS・Bonjour情報", exact=True).click()
+        expect(identified.get_by_text("ipad.local", exact=True)).to_be_visible()
+        expect(identified.get_by_text("_companion-link._tcp", exact=True)).to_be_visible()
+        assert page.evaluate(no_overflow), f"{profile}: mDNS 詳細表示に横スクロールが発生しました"
+        identified.get_by_text("mDNS・Bonjour情報", exact=True).click()
 
         page.locator(".metric.attention").click()
         expect(page.locator(".device")).to_have_count(2)
@@ -121,7 +135,7 @@ def check_page(browser, options, base_url, profile, screenshots):
         expect(page.get_by_role("heading", name="IPアドレス変更")).to_be_visible()
         assert page.evaluate(no_overflow), f"{profile}: 検出履歴に横スクロールが発生しました"
         assert not errors, errors
-        print(f"{profile}: ログイン・カード表示・絞り込み・確認ダイアログ・編集・CSV・履歴 OK")
+        print(f"{profile}: ログイン・カード表示・mDNS詳細・絞り込み・確認ダイアログ・編集・CSV・履歴 OK")
 
 
 def main():
