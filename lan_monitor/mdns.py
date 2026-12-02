@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 
 from .config import INTERFACE
-from .products import Hint, manufacturer, product_hints, specific_names
+from .products import Hint, amazon_friendly_hints, manufacturer, product_hints, specific_names
 from .scanner import UNKNOWN
 
 BROWSE = ("/usr/bin/avahi-browse", "-aprtk", "-d", "local")
@@ -21,6 +21,7 @@ SERVICE_TYPE = re.compile(r"_[a-z0-9][a-z0-9-]{0,61}\._(?:tcp|udp)", re.I | re.A
 ESCAPE = re.compile(rb"\\([0-9]{3}|[\\.\"])")
 TXT_ENTRY = re.compile(r'\s*"((?:[^"\\]|\\.)*)"')
 PRODUCT_KEYS = {"am", "md", "model", "modelid", "modelname", "product", "productname", "manufacturer", "vendor"}
+FRIENDLY_NAME_SOURCE = "TXTの製品名称"
 FEATURES = {
     "_companion-link._tcp": "Apple連携",
     "_googlecast._tcp": "Google Cast",
@@ -54,7 +55,7 @@ class Service:
     service: str
     name_hints: tuple[Hint, ...]
     explicit_name: bool
-    txt_hints: tuple[Hint, ...]
+    txt_hints: tuple[tuple[str, Hint, int], ...]
 
 
 @dataclass
@@ -130,12 +131,17 @@ def _txt_hints(text, service):
         if key in {"manufacturer", "vendor"}:
             maker = manufacturer(value)
             if maker:
-                result.add(Hint(maker))
+                result.add(("TXTの製品情報", Hint(maker), 1))
+        elif key == "n":
+            exact = tuple(hint for hint in product_hints(value, exact=True, amazon_context=True) if hint.maker == "Amazon")
+            # A product token in a user-edited label is weaker than a model
+            # field. Only attempt partial matching on this selected TXT key.
+            result.update((FRIENDLY_NAME_SOURCE, hint, 2 if exact else 1)
+                          for hint in exact or amazon_friendly_hints(value))
         else:
             for hint in product_hints(value, exact=True, amazon_context=amazon):
-                if key != "n" or hint.maker == "Amazon":
-                    result.add(hint)
-    return tuple(sorted(result, key=lambda hint: (hint.maker, hint.name, hint.model)))
+                result.add(("TXTの製品情報", hint, 3))
+    return tuple(sorted(result, key=lambda entry: (entry[0], entry[1].maker, entry[1].name, entry[1].model, entry[2])))
 
 
 def parse_browse(output):
@@ -174,7 +180,7 @@ def _profile(records, addresses, mac, vendor):
     ]
     for record in records:
         candidates.extend(("サービス名", hint, 3 if record.explicit_name else 1) for hint in record.name_hints)
-        candidates.extend(("TXTの製品情報", hint, 3 if hint.name else 1) for hint in record.txt_hints)
+        candidates.extend(record.txt_hints)
     # Locally administered addresses (including private Wi-Fi MACs) have no reliable OUI.
     oui = manufacturer(vendor) if not int(mac[:2], 16) & 2 else None
     if oui:
@@ -185,14 +191,24 @@ def _profile(records, addresses, mac, vendor):
     named = [candidate for candidate in candidates if candidate[1].name]
     product_rank = max((rank for _, _, rank in named), default=0)
     strongest = [hint for _, hint, rank in named if rank == product_rank]
-    names = specific_names({hint.name for hint in strongest})
+    friendly = [hint for source, hint, _ in named if source == FRIENDLY_NAME_SOURCE]
+    contenders = strongest + friendly
+    names = specific_names({hint.name for hint in contenders})
+    # An independent Echo mention is different from the Echo prefix within
+    # Echo Show. The partial parser has already discarded overlapping tokens.
+    if "Echo Show" in names and (
+        {"Echo", "Echo Show"} <= {hint.name for hint in friendly}
+        or any(hint.name == "Echo" and hint.model for hint in contenders)
+    ):
+        names.add("Echo")
     name = next(iter(names)) if len(names) == 1 else UNKNOWN
-    makers = {hint.maker for hint in strongest} or {hint.maker for _, hint, _ in candidates}
+    makers = {hint.maker for hint in contenders} or {hint.maker for _, hint, _ in candidates}
     maker = next(iter(makers)) if len(makers) == 1 else UNKNOWN
     model = UNKNOWN
     evidence = []
     if name != UNKNOWN:
         selected = [(hint, rank) for _, hint, rank in named if hint.name == name]
+        product_rank = max(rank for _, rank in selected)
         kind = selected[0][0].kind or kind
         model_rank = max((rank for hint, rank in selected if hint.model), default=0)
         models = {hint.model for hint, rank in selected if rank == model_rank and hint.model}
@@ -218,7 +234,7 @@ def _profile(records, addresses, mac, vendor):
         or (maker == "Sony" and "_androidtvremote2._tcp" in services)
         or (maker == "NETGEAR" and "_smb._tcp" in services)
     )
-    if name != UNKNOWN and product_rank == 3:
+    if name != UNKNOWN and (product_rank == 3 or (product_rank == 2 and oui == maker and corroborated)):
         confidence = "高"
     elif maker != UNKNOWN and len(names) <= 1 and len(sources) + int(corroborated) > 1:
         confidence = "中"
