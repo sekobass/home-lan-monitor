@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass, field
 
 from .config import INTERFACE
+from .lan_probe import local_path
 from .products import Hint, amazon_friendly_hints, manufacturer, product_hints, specific_names
 from .reported_names import ReportedName, preferred_name, service_names, txt_name_key
 from .scanner import UNKNOWN
@@ -58,6 +59,7 @@ class Service:
     explicit_name: bool
     txt_hints: tuple[tuple[str, Hint, int], ...]
     reported_names: tuple[ReportedName, ...] = field(repr=False)
+    spotify_endpoint: tuple[str, int, str] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -72,6 +74,7 @@ class Profile:
     confidence: str
     evidence: tuple[str, ...]
     reported_name: ReportedName | None = field(default=None, repr=False)
+    spotify_endpoints: tuple[tuple[str, int, str], ...] = field(default=(), repr=False)
 
 
 def _command(argv, deadline):
@@ -127,7 +130,8 @@ def _txt_fields(text, service):
         offset = match.end()
         key, separator, value = match[1].partition("=")
         key = key.lower()
-        if separator and len(value) <= 1024 and (key in PRODUCT_KEYS or key == name_key):
+        spotify_path = service == "_spotify-connect._tcp" and key == "cpath"
+        if separator and len(value) <= 1024 and (key in PRODUCT_KEYS or key == name_key or spotify_path):
             yield key, _avahi_text(value)
 
 
@@ -159,7 +163,7 @@ def parse_browse(output):
         parts = line.split(";", 9)
         if len(parts) != 10:
             continue
-        _, interface, protocol, instance, service, domain, host, ip, _, txt = parts
+        _, interface, protocol, instance, service, domain, host, ip, port, txt = parts
         service = service.lower()
         host = _hostname(host)
         if (
@@ -176,8 +180,13 @@ def parse_browse(output):
         exact = product_hints(label, exact=True, amazon_context=amazon)
         names = exact or product_hints(label, amazon_context=amazon)
         fields = tuple(_txt_fields(txt, service))
+        endpoint = None
+        if service == "_spotify-connect._tcp" and re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535:
+            paths = {value for key, value in fields if key == "cpath"}
+            if len(paths) == 1 and (path := local_path(next(iter(paths)))):
+                endpoint = (ip, int(port), path)
         yield Service(interface, ip, host, service, names, bool(exact), _txt_hints(fields, service),
-                      service_names(service, label, fields))
+                      service_names(service, label, fields), endpoint)
 
 
 def _profile(records, addresses, mac, vendor):
@@ -254,8 +263,9 @@ def _profile(records, addresses, mac, vendor):
         confidence = UNKNOWN
     if not evidence and not feature_evidence:
         evidence.append("製品を特定できる情報なし")
+    spotify = tuple(sorted({record.spotify_endpoint for record in records if record.spotify_endpoint}))
     return Profile(addresses, hostnames, services, name, maker, model, kind, confidence, tuple(evidence + feature_evidence),
-                   preferred_name(records, hostnames))
+                   preferred_name(records, hostnames), spotify)
 
 
 def discover(config, observations, owners, ignored, new_macs, now):

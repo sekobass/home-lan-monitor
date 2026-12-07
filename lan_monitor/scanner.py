@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import INTERFACE
+from .oui import locally_administered, lookup
 
 UNKNOWN = "不明"
 FOOTER = re.compile(r"Ending arp-scan\b.*\b(\d+) responded\s*$")
@@ -32,6 +33,7 @@ class Observation:
     ips: set[str] = field(default_factory=set)
     vendor: str = UNKNOWN
     interfaces: dict[str, set[str]] = field(default_factory=dict)
+    probe_path: tuple[str, str] | None = field(default=None, compare=False)
 
 
 def parse_scan(output, network):
@@ -118,7 +120,8 @@ def scan(config):
     if not eligible:
         raise ScanError("監視ネットワークに接続したインターフェースがありません")
     # Keep automatic selection stable and prefer the interface with the dashboard IP.
-    name, _, _ = min(eligible, key=lambda entry: (str(config.host) not in entry[2], entry[0]))
+    name, _, source_ips = min(eligible, key=lambda entry: (str(config.host) not in entry[2], entry[0]))
+    source_ip = str(config.host) if str(config.host) in source_ips else min(source_ips, key=ipaddress.IPv4Address)
     command = ["/usr/sbin/arp-scan", "--interface", name]
     for option, paths in (
         ("--ouifile", ("/usr/share/arp-scan/ieee-oui.txt",)),
@@ -132,9 +135,21 @@ def scan(config):
     observations = parse_scan(output, config.network)
     for observation in observations.values():
         observation.interfaces.update({ip: {name} for ip in observation.ips})
+        observation.probe_path = (name, source_ip)
     for local_interface, local_mac, local_ips in candidates:
         observation = observations.setdefault(local_mac, Observation())
         observation.ips.update(local_ips)
+        observation.probe_path = None
         for ip in local_ips:
             observation.interfaces.setdefault(ip, set()).add(local_interface)
+    for mac, observation in observations.items():
+        observation.vendor = UNKNOWN if locally_administered(mac) else lookup(config.database, mac) or observation.vendor
     return observations
+
+
+def verify_owner(config, interface, ip, mac):
+    """Confirm just this device; these results do not affect monitor state."""
+    output = _run(["/usr/sbin/arp-scan", "--interface", interface, "--retry=1", "--timeout=300", ip],
+                  1.25, "詳細調査の ARP 確認", allow_vendor_warnings=True)
+    observed = parse_scan(output, config.network)
+    return set(observed) == {mac} and observed[mac].ips == {ip}

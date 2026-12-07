@@ -7,6 +7,7 @@ interval_seconds = 300
 timeout_seconds = 60
 mdns_enabled = true
 mdns_timeout_seconds = 8
+enhanced_discovery = true
 
 [web]
 host = "192.168.3.55"

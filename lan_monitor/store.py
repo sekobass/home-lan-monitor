@@ -90,6 +90,21 @@ CREATE TABLE IF NOT EXISTS device_reported_names (
     priority INTEGER NOT NULL,
     observed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS device_investigations (
+    mac TEXT PRIMARY KEY REFERENCES devices(mac),
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'complete', 'failed', 'canceled')),
+    requested_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    manual INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS device_evidence (
+    mac TEXT NOT NULL REFERENCES devices(mac),
+    source TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY(mac, source)
+);
 """
 
 # Wait beyond the usual 120-second mDNS address-record TTL after IP reuse.
@@ -129,6 +144,7 @@ def merge_mdns_profile(profile, now, prior=None):
     """Keep confirmed fields independently of the latest network observation."""
     current = asdict(profile)
     current.pop("reported_name")
+    current.pop("spotify_endpoints")
     old = json.loads(prior["data"]) if prior else {}
     old_time = prior["observed_at"] if prior else 0
     new_source = {"at": now, "confidence": profile.confidence, "evidence": profile.evidence}
@@ -437,6 +453,126 @@ class Store:
             return db.execute(
                 "SELECT name, source, observed_at FROM device_reported_names WHERE mac = ?", (mac,)
             ).fetchone()
+
+    def investigation_data(self, mac=None):
+        """Read saved evidence independently of the latest investigation outcome."""
+        with self.connection() as db:
+            condition, params = (" WHERE mac = ?", (mac,)) if mac is not None else ("", ())
+            states = {row["mac"]: dict(row) for row in db.execute("SELECT * FROM device_investigations" + condition, params)}
+            evidence = {}
+            for row in db.execute("SELECT * FROM device_evidence" + condition + " ORDER BY source", params):
+                evidence.setdefault(row["mac"], []).append({
+                    **json.loads(row["data"]), "observed_at": row["observed_at"],
+                })
+            return states, evidence
+
+    def enqueue_investigations(self, macs, now, manual):
+        with self.connection(write=True) as db:
+            pending = db.execute(
+                "SELECT COUNT(*) FROM device_investigations WHERE state IN ('queued', 'running')"
+            ).fetchone()[0]
+            added = 0
+            for mac in dict.fromkeys(macs):
+                if pending + added >= 64 or (not manual and added >= 4):
+                    break
+                previous = db.execute(
+                    "SELECT state, finished_at FROM device_investigations WHERE mac = ?", (mac,)
+                ).fetchone()
+                if previous and (
+                    previous["state"] in {"queued", "running"}
+                    or (previous["finished_at"] is not None and
+                        now - previous["finished_at"] < (60 if manual else 86400))
+                ):
+                    continue
+                added += db.execute(
+                    """INSERT INTO device_investigations (mac, state, requested_at, manual)
+                       SELECT mac, 'queued', ?, ? FROM devices WHERE mac = ? AND online = 1
+                       ON CONFLICT(mac) DO UPDATE SET state = 'queued', requested_at = excluded.requested_at,
+                           manual = excluded.manual, message = ''""",
+                    (now, int(manual), mac),
+                ).rowcount
+            return added
+
+    def claim_investigation(self, now):
+        with self.connection(write=True) as db:
+            db.execute(
+                """UPDATE device_investigations SET state = 'failed', finished_at = ?,
+                   message = '待機時間を超えました' WHERE state = 'queued' AND requested_at < ?""",
+                (now, now - 1800),
+            )
+            job = db.execute(
+                """SELECT * FROM device_investigations WHERE state = 'queued'
+                   ORDER BY manual DESC, requested_at, mac LIMIT 1"""
+            ).fetchone()
+            if job:
+                db.execute("UPDATE device_investigations SET state = 'running' WHERE mac = ?", (job["mac"],))
+            return job
+
+    def recover_investigations(self):
+        with self.connection(write=True) as db:
+            db.execute("UPDATE device_investigations SET state = 'queued' WHERE state = 'running'")
+
+    def cancel_investigations(self, now, mac=None):
+        with self.connection(write=True) as db:
+            return db.execute(
+                """UPDATE device_investigations SET state = 'canceled', finished_at = ?, message = '中止しました'
+                   WHERE state IN ('queued', 'running') AND (? IS NULL OR mac = ?)""",
+                (now, mac, mac),
+            ).rowcount
+
+    @staticmethod
+    def _investigation_target(db, job, ip, now):
+        row = db.execute(
+            """SELECT 1 FROM device_investigations AS j
+               JOIN devices AS d ON d.mac = j.mac
+               JOIN mdns_ipv4_owners AS o ON o.mac = d.mac
+               JOIN monitor_status AS s ON s.id = 1
+               WHERE j.mac = ? AND j.requested_at = ? AND j.state = 'running'
+                 AND o.ip = ? AND o.blocked_until <= ? AND d.online = 1
+                 AND s.scan_error IS NULL AND d.last_seen = s.last_scan
+                 AND EXISTS (SELECT 1 FROM json_each(d.ips) WHERE value = o.ip)""",
+            (job["mac"], job["requested_at"], ip, now),
+        ).fetchone()
+        return row is not None
+
+    def investigation_target(self, job, ip, now):
+        with self.connection() as db:
+            return self._investigation_target(db, job, ip, now)
+
+    def finish_investigation(self, job, ip, now, evidence, message):
+        with self.connection(write=True) as db:
+            if ip and not self._investigation_target(db, job, ip, now):
+                evidence = []
+                message = "接続状況または IP と MAC の対応が変わりました"
+            state = "complete" if any(item.source != "tcp" for item in evidence) else "failed"
+            changed = db.execute(
+                """UPDATE device_investigations SET state = ?, finished_at = ?, message = ?
+                   WHERE mac = ? AND requested_at = ? AND state = 'running'""",
+                (state, now, message, job["mac"], job["requested_at"]),
+            ).rowcount
+            if not changed:
+                return
+            for result in evidence:
+                current = asdict(result)
+                prior = db.execute(
+                    "SELECT data FROM device_evidence WHERE mac = ? AND source = ?", (job["mac"], result.source)
+                ).fetchone()
+                if prior:
+                    old = json.loads(prior["data"])
+                    previous_rank = CONFIDENCE_RANK.get(old["confidence"], 0)
+                    current_rank = CONFIDENCE_RANK[result.confidence]
+                    if previous_rank > current_rank or (old["model"] and not result.model):
+                        continue
+                    if previous_rank == current_rank and old["model"] and old["model"].casefold() != result.model.casefold():
+                        old["details"]["照合結果"] = "新しい型式情報と矛盾したため前回の判定を保持"
+                        db.execute("UPDATE device_evidence SET data = ? WHERE mac = ? AND source = ?",
+                                   (json.dumps(old, ensure_ascii=False), job["mac"], result.source))
+                        continue
+                db.execute(
+                    """INSERT INTO device_evidence (mac, source, observed_at, data) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(mac, source) DO UPDATE SET data = excluded.data, observed_at = excluded.observed_at""",
+                    (job["mac"], result.source, now, json.dumps(current, ensure_ascii=False)),
+                )
 
     def fail_scan(self, now, detail):
         with self.connection(write=True) as db:

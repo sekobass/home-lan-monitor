@@ -6,6 +6,7 @@ import io
 import ipaddress
 import json
 import secrets
+from collections import Counter
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -16,6 +17,9 @@ from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
 from .auth import Auth
+from .investigation import SOURCE_LABELS, STATE_LABELS, combined_information
+from .lan_probe import PORT_LABELS
+from .oui import locally_administered, lookup
 from .scanner import UNKNOWN
 from .store import CONFIDENCE_RANK, EVENT_LABELS, Store, timestamp
 
@@ -28,7 +32,7 @@ DEVICE_COLUMNS = (
     ("model", "推定型式", 152), ("kind", "機器種別", 140), ("confidence", "識別確度", 104),
     ("location", "設置場所", 130), ("purpose", "用途", 130),
     ("first", "初回検出日時", 175), ("recent", "最終検出日時", 175),
-    ("notes", "備考", 192), ("details", "mDNS・Bonjour詳細", 202), ("actions", "操作", 164),
+    ("notes", "備考", 192), ("details", "mDNS・Bonjour詳細", 202), ("actions", "操作", 275),
 )
 SORT_COLUMNS = {key for key, _, _ in DEVICE_COLUMNS[:-2]}
 DEFAULT_DEVICE_SORT = "default"
@@ -68,7 +72,9 @@ def device_values(row, profile, reported):
         "ip": (display_ips(row["ips"]) if row["ips"] else "") or UNKNOWN,
         "mac": row["mac"],
         "reported_name": reported["name"] if reported else UNKNOWN,
-        "maker": maker if maker and maker != UNKNOWN else row["vendor"] or UNKNOWN,
+        "maker": maker if maker and maker != UNKNOWN else (
+            profile.get("oui_vendor", row["vendor"]) or UNKNOWN
+        ),
         "model": profile.get("model") or UNKNOWN,
         "kind": profile.get("kind") or UNKNOWN,
         "confidence": profile.get("confidence") or UNKNOWN,
@@ -267,6 +273,8 @@ def create_app(config, auth=None):
         approved = sum(row["approved"] for row in rows)
         filters = device_filters(request.args)
         reported_names = store.reported_names()
+        investigations, evidence = store.investigation_data()
+        combined, labels = discovery_views(rows, profiles, reported_names, evidence)
         sort_links = {
             key: url_for("dashboard", _anchor="devices", **(
                 filters | {"sort": key, "direction": "desc" if filters["sort"] == key and filters["direction"] == "asc" else "asc"}
@@ -278,16 +286,74 @@ def create_app(config, auth=None):
         running = heartbeat is not None and 0 <= now - heartbeat <= config.timeout + 35
         return render_template(
             "dashboard.html", status=status, running=running,
-            rows=filtered_devices(rows, filters, profiles, reported_names),
+            rows=filtered_devices(rows, filters, combined, labels),
             total=len(rows), online=online, approved=approved, columns=DEVICE_COLUMNS,
             filters=filters, text_filter_columns=TEXT_FILTER_COLUMNS, sort_links=sort_links,
             column_filters_active=any(key.startswith("filter_") for key in filters),
             profiles=profiles, reported_names=reported_names, mdns_field_labels=MDNS_FIELD_LABELS,
+            investigations=investigations, investigation_counts=Counter(item["state"] for item in investigations.values()),
+            enhanced_discovery=config.enhanced_discovery, investigation_labels=STATE_LABELS,
         )
 
     def dashboard_return_url(anchor=None):
         filters = device_filters(request.args) if request.args else {}
         return url_for("dashboard", _anchor=anchor, **filters)
+
+    def mac_vendor(row):
+        if locally_administered(row["mac"]):
+            return "", "ローカル管理MAC"
+        vendor = lookup(config.database, row["mac"])
+        if vendor:
+            return vendor, "IEEE OUI"
+        return row["vendor"] if row["vendor"] != UNKNOWN else "", "arp-scan"
+
+    def discovery_views(rows, profiles, reported, evidence):
+        combined, labels = {}, dict(reported)
+        for row in rows:
+            mac = row["mac"]
+            vendor, _ = mac_vendor(row)
+            identity, label, _, _ = combined_information(profiles.get(mac), labels.get(mac), evidence.get(mac, ()), vendor)
+            identity["oui_vendor"] = f"{vendor}（OUI）" if vendor else UNKNOWN
+            combined[mac] = identity
+            if label:
+                labels[mac] = label
+        return combined, labels
+
+    @app.get("/investigations")
+    def investigations():
+        states, evidence = store.investigation_data()
+        _, rows = store.dashboard()
+        devices = {row["mac"]: row for row in rows}
+        latest = sorted(states.values(), key=lambda item: (-item["requested_at"], item["mac"]))
+        return render_template("investigations.html", jobs=latest, devices=devices, evidence=evidence,
+                               labels=STATE_LABELS, counts=Counter(item["state"] for item in latest),
+                               back_url=dashboard_return_url("devices"), filters=device_filters(request.args))
+
+    @app.post("/investigations/request")
+    def request_investigation():
+        if not config.enhanced_discovery:
+            abort(400)
+        scope = request.form.get("scope", "selected")
+        if scope == "selected":
+            macs = request.form.getlist("mac")[:64]
+        elif scope in {"unapproved", "insufficient"}:
+            _, rows = store.dashboard()
+            combined, _ = discovery_views(rows, store.mdns_profiles(), {}, store.investigation_data()[1])
+            macs = [row["mac"] for row in rows if
+                    (not row["approved"] if scope == "unapproved" else combined[row["mac"]]["model"] == UNKNOWN)]
+        else:
+            abort(400)
+        count = store.enqueue_investigations(macs, timestamp(), manual=True)
+        flash(f"{count} 台を詳細調査の待機列に追加しました。" if count else
+              "追加できる機器がありません。接続状態、待機列、前回調査からの間隔を確認してください。",
+              "success" if count else "info")
+        return redirect(dashboard_return_url("devices"), code=303)
+
+    @app.post("/investigations/cancel")
+    def cancel_investigation():
+        count = store.cancel_investigations(timestamp(), request.form.get("mac") or None)
+        flash(f"{count} 台の調査を中止しました。", "info")
+        return redirect(url_for("investigations", **device_filters(request.args)), code=303)
 
     @app.route("/devices/<mac>/edit", methods=["GET", "POST"])
     def edit(mac):
@@ -306,10 +372,18 @@ def create_app(config, auth=None):
             status = 400
         profile = store.mdns_profile(mac)
         reported = store.reported_name(mac)
+        states, evidence = store.investigation_data(mac)
+        findings = evidence.get(mac, [])
+        vendor, vendor_source = mac_vendor(row)
+        identity, display_label, conflicts, echo = combined_information(profile, reported, findings, vendor)
+        identity["oui_vendor"] = f"{vendor}（OUI）" if vendor else UNKNOWN
         return render_template(
             "edit.html", row=row, form=form, fields=EDIT_FIELDS, labels=EDIT_LABELS, profile=profile,
-            reported=reported, values=device_values(row, profile or {}, reported), mdns_field_labels=MDNS_FIELD_LABELS,
-            back_url=dashboard_return_url("devices"),
+            reported=reported, values=device_values(row, identity, display_label), mdns_field_labels=MDNS_FIELD_LABELS,
+            back_url=dashboard_return_url("devices"), investigation=states.get(mac), findings=findings,
+            port_labels=PORT_LABELS, source_labels=SOURCE_LABELS, investigation_labels=STATE_LABELS,
+            vendor=vendor, vendor_source=vendor_source, conflicts=conflicts, echo=echo,
+            shown_reported=display_label,
         ), status
 
     @app.post("/devices/<mac>/<action>")
@@ -364,7 +438,8 @@ def create_app(config, auth=None):
             filters = {key: filters[key] for key in ("sort", "direction")}
         columns = [(key, label) for key, label, _ in DEVICE_COLUMNS[:-2]
                    if key != "reported_name" or include_reported]
-        selected = filtered_devices(rows, filters, profiles, reported_names)
+        combined, labels = discovery_views(rows, profiles, reported_names, store.investigation_data()[1])
+        selected = filtered_devices(rows, filters, combined, labels)
         return csv_response(
             "home-lan-devices-all.csv" if scope == "all" else "home-lan-devices.csv",
             [label for _, label in columns],

@@ -1,0 +1,49 @@
+{% from "_device_fields.html" import acquired_field %}
+<section class="device-edit-manual investigation-detail" aria-labelledby="investigation-title">
+  <h2 id="investigation-title">詳細調査</h2>
+  <dl class="acquired-grid">
+    {{ acquired_field('MACベンダー', vendor or ('ローカル管理MAC' if vendor_source == 'ローカル管理MAC' else '不明')) }}
+    {% if vendor %}
+      {{ acquired_field('MACベンダーの取得元', vendor_source) }}
+    {% endif %}
+    {{ acquired_field('調査状態', investigation_labels[investigation.state] if investigation else '未調査') }}
+    {{ acquired_field('最終調査要求日時（JST）', investigation.requested_at|datetime('不明') if investigation else '不明') }}
+    {{ acquired_field('最終調査日時（JST）', investigation.finished_at|datetime('不明') if investigation else '不明') }}
+    {% if investigation and investigation.message %}
+      {{ acquired_field('調査結果', investigation.message) }}
+    {% endif %}
+    {% if shown_reported and shown_reported.source in ['UPnP・SSDP', 'Spotify Connect', 'NetBIOS'] %}
+      {{ acquired_field('機器申告名称の取得元', shown_reported.source) }}
+      {{ acquired_field('機器申告名称の最終取得日時（JST）', shown_reported.observed_at|datetime('不明')) }}
+    {% endif %}
+  </dl>
+  {% if echo %}
+    <p class="sub">識別候補　Echo 系列。Amazon の情報と追加の根拠（{{ echo|join('、') }}）からの推測です。</p>
+  {% endif %}
+  {% if conflicts %}
+    <p class="sub">取得元の情報が一致しない項目は判定を保留しています。</p>
+  {% endif %}
+  {% if findings %}
+  {% for item in findings %}
+  <article class="investigation-evidence">
+    <h3>{{ source_labels[item.source] }}</h3>
+    <dl class="acquired-grid">
+      {{ acquired_field('最終取得成功日時（JST）', item.observed_at|datetime('不明')) }}
+      {% if item.source != 'tcp' %}
+        {{ acquired_field('ポート', item.port ~ ('/UDP' if item.source == 'netbios' else '/TCP')) }}
+      {% endif %}
+      {{ acquired_field('確認した情報', port_labels.get(item.source, 'TCP 接続のみ確認（サービス不明）')) }}
+      {{ acquired_field('識別確度', item.confidence) }}
+      {{ acquired_field('判定理由', 'プロトコルで型式情報を取得' if item.confidence == '高' else ('製品表記を照合して推定' if item.confidence == '中' else 'サービス応答や限定的な情報を確認')) }}
+      {% if item.name %}{{ acquired_field('製品名称', item.name) }}{% endif %}
+      {% if item.model %}{{ acquired_field('型式', item.model) }}{% endif %}
+      {% for label, value in item.details.items() %}
+        {{ acquired_field(label, value) }}
+      {% endfor %}
+    </dl>
+  </article>
+  {% endfor %}
+  {% else %}
+    <p class="sub">追加の取得結果はありません。</p>
+  {% endif %}
+</section>

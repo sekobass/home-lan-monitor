@@ -287,6 +287,14 @@ textarea { resize: vertical; }
 .device-edit-manual { border-top: 1px solid var(--line); margin-top: 1.05rem; padding-top: 1rem; }
 .device-edit-form { gap: .75rem 1rem; }
 .device-edit-form :is(.edit-notes, .actions) { grid-column: 1 / -1; }
+.investigation-toolbar { padding: .75rem; margin-bottom: .75rem; }
+.investigation-toolbar .sub { margin-top: .35rem; }
+.investigation-detail { margin-top: 1rem; }
+.investigation-detail h2, .investigation-detail h3 { margin-bottom: .45rem; }
+.investigation-detail .detail-fields { margin-bottom: .8rem; }
+.investigation-evidence { border-top: 1px solid var(--line); margin-top: .6rem; padding-top: .6rem; }
+.investigation-result { padding: .85rem 1rem; margin-top: .55rem; }
+.investigation-result .sub { margin-bottom: .35rem; }
 .copy-status { margin-top: .5rem; color: var(--muted); font-size: .82rem; }
 .copy-status:empty { margin: 0; }
 .copy-buffer { position: fixed; inset: 0 auto auto 0; opacity: 0; pointer-events: none; }

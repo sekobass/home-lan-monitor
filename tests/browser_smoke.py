@@ -369,8 +369,24 @@ def check_page(browser, options, base_url, profile, screenshots):
         page.get_by_role("link", name="検出履歴").click()
         expect(page.get_by_role("heading", name="IPアドレス変更")).to_be_visible()
         assert page.evaluate(no_overflow)
+        page.goto("/?q=検証機器+" + str({
+            "PC-1920x1080": 1, "PC-1366x768": 2, "tablet-1024x768": 3, "phone-390x844": 4,
+        }[profile]).zfill(2))
+        expect(page.locator(".device")).to_have_count(1)
+        selected = page.locator("[data-investigation-select]")
+        click_grid(page, selected, profile)
+        expect(selected).to_be_checked()
+        page.clock.fast_forward(31000)
+        expect(selected).to_be_checked()
+        page.get_by_role("button", name="選択した機器を調査").click()
+        page.get_by_role("link", name="調査結果一覧").click()
+        expect(page.get_by_role("heading", name="詳細調査結果")).to_be_visible()
+        expect(page.get_by_text("待機中", exact=False).first).to_be_visible()
+        page.get_by_role("button", name="中止", exact=True).click()
+        expect(page.get_by_text(" · 中止 · ", exact=False).last).to_be_visible()
+        assert page.evaluate(no_overflow)
         assert not errors, errors
-        print(f"{profile}: 固定列・設定復元・自動更新・編集画面・コピー・保存とキャンセル・CSV・履歴 OK")
+        print(f"{profile}: 固定列・設定復元・自動更新・編集・CSV・履歴・詳細調査の選択と中止 OK")
 
 
 

@@ -5,11 +5,12 @@ import fcntl
 import logging
 import signal
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .investigation import Investigator
 from .mdns import DiscoveryError, discover
 from .scanner import ScanError, scan
 from .store import Store, timestamp
@@ -86,18 +87,23 @@ class Monitor:
         self.clock = clock
         self.store = Store(config.database)
         self.mdns_error = None
+        self.investigator = None
 
     def tick(self):
         scanned = self.store.claim_scan(self.clock(), self.config.interval)
         mdns_scan = None
+        ownership = new_macs = None
         if scanned:
             try:
                 observations = self.scanner(self.config)
             except ScanError as exc:
                 self.store.fail_scan(self.clock(), str(exc))
                 LOGGER.warning("スキャン失敗: %s", exc)
+                if self.investigator:
+                    self.investigator.publish({}, {}, set())
             else:
                 candidates = self.store.complete_scan(observations, self.clock(), self.notifications.enabled)
+                ownership, _, new_macs = candidates
                 LOGGER.info("スキャン完了: %d 台", len(observations))
                 if self.config.mdns_enabled:
                     mdns_scan = (observations, *candidates)
@@ -109,8 +115,10 @@ class Monitor:
                 self.store.finish_notification(notice, self.clock(), error, retry_after)
                 if error:
                     LOGGER.warning("ntfy 送信失敗: %s", error)
-        if mdns_scan is not None:
-            self.refresh_mdns(*mdns_scan)
+        profiles = self.refresh_mdns(*mdns_scan) if mdns_scan is not None else {}
+        if self.investigator and ownership is not None:
+            paths = {mac: device.probe_path for mac, device in observations.items() if device.probe_path}
+            self.investigator.publish(ownership, profiles, new_macs, paths)
         return scanned or notice is not None
 
     def refresh_mdns(self, observations, owners, ignored, new_macs):
@@ -120,10 +128,11 @@ class Monitor:
             if str(exc) != self.mdns_error:
                 self.mdns_error = str(exc)
                 LOGGER.warning("mDNS 取得をスキップ: %s", exc)
-            return
+            return {}
         self.mdns_error = None
         if profiles:
             self.store.save_mdns_profiles(profiles, self.clock())
+        return profiles
 
     def run(self):
         stop = threading.Event()
@@ -132,9 +141,14 @@ class Monitor:
         with worker_lock(self.config.database):
             self.store.initialize()
             self.store.begin_monitor(self.clock(), self.notifications.enabled)
+            investigator = (
+                Investigator(self.config, self.store, self.clock) if self.config.enhanced_discovery else nullcontext()
+            )
             try:
-                while not stop.is_set():
-                    if not self.tick():
-                        stop.wait(2)
+                with investigator as self.investigator:
+                    while not stop.is_set():
+                        if not self.tick():
+                            stop.wait(2)
             finally:
+                self.investigator = None
                 self.store.stop_monitor()

@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from werkzeug.security import generate_password_hash
 
 from lan_monitor.auth import Auth
+from lan_monitor.lan_probe import Evidence
 from lan_monitor.mdns import Profile
 from lan_monitor.reported_names import ReportedName
 from lan_monitor.store import Store, timestamp
@@ -61,13 +62,49 @@ class WebTests(unittest.TestCase):
         return self.csrf("/")
 
     def test_all_management_routes_require_login(self):
-        for url in ("/", "/history", "/devices.csv", "/history.csv", f"/devices/{A}/edit"):
+        for url in ("/", "/history", "/devices.csv", "/history.csv", "/investigations", f"/devices/{A}/edit"):
             response = self.request(url)
             self.assertEqual((response.status_code, response.location), (303, "/login"))
-        for url in ("/scan", "/notifications/test", f"/devices/{A}/approve"):
+        for url in ("/scan", "/notifications/test", "/investigations/request", "/investigations/cancel", f"/devices/{A}/approve"):
             self.assertEqual(self.request(url, "POST").status_code, 303)
         self.assertEqual(self.store.status()["scan_requested"], 0)
         self.assertEqual(self.store.device(A)["approved"], 0)
+
+    def test_investigation_requests_results_cancel_and_names_in_csv(self):
+        token = self.login()
+        self.store.approval(B, True, timestamp())
+        self.assertEqual(self.request("/investigations/request", "POST", {"scope": "unapproved"}).status_code, 400)
+        self.assertEqual(self.request("/investigations/request", "POST", {
+            "_csrf": token, "scope": "unapproved",
+        }).status_code, 303)
+        states, _ = self.store.investigation_data()
+        self.assertEqual(set(states), {A})
+        now = timestamp()
+        job = self.store.claim_investigation(now)
+        self.store.finish_investigation(job, "192.168.3.170", now, [
+            Evidence("spotify", 4070, "Echo", "Amazon", "Echo Dot", "スピーカー", "高", "所有者のリビング"),
+        ], "取得完了")
+        self.assertEqual(self.request("/investigations/request", "POST", {
+            "_csrf": token, "scope": "insufficient",
+        }).status_code, 303)
+        self.assertEqual(self.store.investigation_data()[0][B]["state"], "queued")
+        self.assertEqual(self.request("/investigations/cancel", "POST", {
+            "_csrf": token, "mac": B,
+        }).status_code, 303)
+        self.assertEqual(self.store.investigation_data()[0][B]["state"], "canceled")
+        result = self.request("/investigations?sort=model").get_data(as_text=True)
+        for label in ("調査結果", "Echo Dot", "取得完了", "中止"):
+            self.assertIn(label, result)
+        detail = self.request(f"/devices/{A}/edit").get_data(as_text=True)
+        for label in ("Spotify Connect", "所有者のリビング", "最終取得成功日時", "4070/TCP"):
+            self.assertIn(label, detail)
+        exported = self.request("/devices.csv").data
+        self.assertTrue(exported.startswith(b"\xef\xbb\xbf"))
+        self.assertIn("Echo Dot".encode(), exported)
+        self.assertNotIn("所有者のリビング".encode(), exported)
+        self.assertIn("所有者のリビング".encode(), self.request("/devices.csv", "POST", {
+            "_csrf": token, "include_reported_name": "1",
+        }).data)
 
     def test_login_logout_and_client_network_and_host_restrictions(self):
         self.assertEqual(self.request("/login", address="10.10.0.4").status_code, 403)

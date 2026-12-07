@@ -37,6 +37,7 @@ RULES = (
      r"(?:sony[ -]*)?(?:(?:blu[ -]?ray[ -]+)?(?P<model>(?:bdp|ubp|bdz)-[a-z]{0,2}\d{2,5}[a-z]{0,2})|blu[ -]?ray)"),
     ("Raspberry Pi", "Raspberry Pi", "シングルボードコンピューター",
      r"raspberry[ -]*pi[ -]+(?P<model>[1-5][ -]+model[ -]+[ab]\+?)|(?:raspberry[ -]*pi|raspi)(?=\d|[^a-z0-9]|$)"),
+    ("BUFFALO", "BUFFALO LT-V200", "メディアプレーヤー", r"(?:buffalo[ -]+)?(?P<model>lt-v200)(?:-[0-9a-f]{6})?"),
     ("BUFFALO", "BUFFALO LinkStation", "NAS", r"(?:buffalo[ -]+)?link[ -]*station(?:[ -]+(?P<model>ls-?[a-z0-9]{3,12}))?"),
     ("BUFFALO", "BUFFALO TeraStation", "NAS", r"(?:buffalo[ -]+)?tera[ -]*station(?:[ -]+(?P<model>ts-?[a-z0-9]{3,12}))?"),
     ("BUFFALO", "BUFFALO ルーター", "ルーター", r"(?:buffalo[ -]+)?(?P<model>(?:wsr|wxr|wtr|whr)-[a-z0-9]{3,14})|buffalo[ -]+router"),
@@ -65,7 +66,8 @@ PRODUCT_RULES = tuple(
     for maker, name, kind, pattern in RULES
 )
 PRODUCT_PARENTS = {"Fire TV Stick": "Fire TV", "Fire TV": "Amazon Fire", "Fireタブレット": "Amazon Fire",
-                   "Echo Show": "Echo"}
+                   "Echo Show": "Echo", "BUFFALO ルーター": "BUFFALO AirStation",
+                   "BUFFALO アクセスポイント": "BUFFALO AirStation"}
 AMAZON_FRIENDLY_PRODUCTS = {"Fire TV Stick", "Echo", "Echo Show", "Fireタブレット"}
 # Reject URL, email and key/value-like labels before looking for a token.
 UNSAFE_FRIENDLY_NAME = re.compile(r"[@:/\\?#=%<>&]|\b(?:[a-z0-9-]+\.)+[a-z]{2,63}\b", re.I | re.ASCII)

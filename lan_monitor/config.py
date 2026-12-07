@@ -23,6 +23,7 @@ class Config:
     port: int
     mdns_enabled: bool = True
     mdns_timeout: int = 8
+    enhanced_discovery: bool = True
 
     @classmethod
     def load(cls, path):
@@ -38,6 +39,7 @@ class Config:
         timeout = monitor.get("timeout_seconds", 60)
         mdns_enabled = monitor.get("mdns_enabled", True)
         mdns_timeout = monitor.get("mdns_timeout_seconds", 8)
+        enhanced_discovery = monitor.get("enhanced_discovery", True)
         port = web.get("port", 8081)
         if (
             not any(network.subnet_of(block) for block in (
@@ -55,13 +57,14 @@ class Config:
             or type(timeout) is not int or not 1 <= timeout <= 300
             or type(mdns_enabled) is not bool
             or type(mdns_timeout) is not int or not 1 <= mdns_timeout <= 15
+            or type(enhanced_discovery) is not bool
             or type(port) is not int or not 1024 <= port <= 65535
         ):
             raise ValueError("監視ネットワーク、Webアドレス、ポート、または間隔の設定が無効です")
         return cls(
             path.parent / data["storage"]["database"],
             path.parent / web["auth_file"],
-            network, interface, interval, timeout, host, port, mdns_enabled, mdns_timeout,
+            network, interface, interval, timeout, host, port, mdns_enabled, mdns_timeout, enhanced_discovery,
         )
 
 

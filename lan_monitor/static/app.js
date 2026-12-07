@@ -13,7 +13,7 @@ document.addEventListener("submit", (event) => {
       confirmingApproval = false;
     }
   }
-  if (!event.defaultPrevented && (message || form.closest('[data-dashboard-region="scan-actions"], .device-filters'))) {
+  if (!event.defaultPrevented && (message || form.closest('[data-dashboard-region="scan-actions"], .device-filters, .investigation-toolbar, .device-actions'))) {
     submittingDashboard = true;
   }
 });
@@ -242,6 +242,7 @@ function configureDashboard(table, refresh) {
       const expanded = new Set(
         [...table.querySelectorAll(".device-discovery[open]")].map((detail) => detail.closest("[data-device-mac]").dataset.deviceMac)
       );
+      const selected = new Set([...table.querySelectorAll("[data-investigation-select]:checked")].map((input) => input.value));
       const focusedMac = document.activeElement?.closest(".device-discovery > summary")?.closest("[data-device-mac]")?.dataset.deviceMac;
       const windowPosition = [window.scrollX, window.scrollY];
       const tablePosition = [scroll.scrollLeft, scroll.scrollTop];
@@ -250,6 +251,8 @@ function configureDashboard(table, refresh) {
         const detail = row.querySelector(".device-discovery");
         if (expanded.has(row.dataset.deviceMac)) detail.open = true;
         if (row.dataset.deviceMac === focusedMac) focusTarget = detail.querySelector("summary");
+        const input = row.querySelector("[data-investigation-select]");
+        if (input && !input.disabled && selected.has(input.value)) input.checked = true;
       }
       for (const [current, next] of regions) current.replaceWith(next);
       focusTarget?.focus({preventScroll: true});

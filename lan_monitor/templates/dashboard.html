@@ -94,6 +94,18 @@
       <button class="button" type="submit">列フィルターを適用</button>
     </details>
   </form>
+  {% if enhanced_discovery %}
+  <section class="panel investigation-toolbar" aria-label="詳細調査">
+    <form id="bulk-investigations" method="post" class="actions" action="{{ url_for('request_investigation', **filters) }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button type="submit" name="scope" value="selected" class="button">選択した機器を調査</button>
+      <button type="submit" name="scope" value="unapproved" class="button">未確認機器を調査</button>
+      <button type="submit" name="scope" value="insufficient" class="button">型式不明の機器を調査</button>
+      <a class="button" href="{{ url_for('investigations', **filters) }}">調査結果一覧</a>
+    </form>
+    <p class="sub" data-dashboard-region="investigation-counts">待機 {{ investigation_counts.queued }} · 調査中 {{ investigation_counts.running }} · 完了 {{ investigation_counts.complete }} · 失敗 {{ investigation_counts.failed }} · 中止 {{ investigation_counts.canceled }}</p>
+  </section>
+  {% endif %}
   <div class="panel device-table-scroll" role="region" aria-label="機器一覧テーブル" aria-describedby="device-table-note" tabindex="0">
     <table class="device-table">
       <colgroup>
@@ -133,7 +145,16 @@
                 <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
                 <button class="button {{ 'danger' if row.approved else 'primary' }}" type="submit">{{ '承認解除' if row.approved else '承認する' }}</button>
               </form>
+              {% if enhanced_discovery %}
+              <form method="post" action="{{ url_for('request_investigation', **filters) }}">
+                <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+                <input type="hidden" name="mac" value="{{ row.mac }}">
+                <button class="button" type="submit"{% if not row.online or (investigations.get(row.mac, {}).state in ['queued', 'running']) %} disabled{% endif %}>詳細調査</button>
+              </form>
+              <input type="checkbox" name="mac" value="{{ row.mac }}" form="bulk-investigations" data-investigation-select aria-label="{{ values.name }}（{{ row.mac }}）を調査対象に選択"{% if not row.online %} disabled{% endif %}>
+              {% endif %}
             </div>
+            {% if investigations.get(row.mac) %}<span class="sub">{{ investigation_labels[investigations[row.mac].state] }}</span>{% endif %}
             {% else %}
             <span class="cell-text{% if key in ['ip', 'mac'] %} mono{% endif %}">{{ values[key] }}</span>
             {% endif %}
