@@ -118,7 +118,8 @@ class Monitor:
         profiles = self.refresh_mdns(*mdns_scan) if mdns_scan is not None else {}
         if self.investigator and ownership is not None:
             paths = {mac: device.probe_path for mac, device in observations.items() if device.probe_path}
-            self.investigator.publish(ownership, profiles, new_macs, paths)
+            self.investigator.publish(ownership, profiles, new_macs, paths,
+                                      mdns_error=self.mdns_error if mdns_scan is not None else None)
         return scanned or notice is not None
 
     def refresh_mdns(self, observations, owners, ignored, new_macs):

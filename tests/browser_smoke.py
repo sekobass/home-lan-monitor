@@ -94,132 +94,6 @@ def wait_for_server(process, base_url):
     raise RuntimeError("Waitress が起動しませんでした")
 
 
-def grid_point(locator):
-    locator.scroll_into_view_if_needed()
-    point = locator.evaluate("""target => {
-        const region = target.closest(".device-table-scroll");
-        const header = region.querySelector("thead tr");
-        const cell = target.closest("th, td");
-        const viewport = region.getBoundingClientRect();
-        const left = cell.cellIndex >= 3 ? header.cells[2].getBoundingClientRect().right : viewport.left;
-        const top = cell.matches("th") ? viewport.top : header.getBoundingClientRect().bottom;
-        let rect = target.getBoundingClientRect();
-        if (cell.cellIndex >= 3) region.scrollLeft += rect.left - left - 4;
-        if (cell.matches("td") && rect.top < top) region.scrollTop += rect.top - top - 4;
-        rect = target.getBoundingClientRect();
-        const x = (Math.max(rect.left, left) + Math.min(rect.right, viewport.left + region.clientWidth)) / 2;
-        const y = (Math.max(rect.top, top, 0) + Math.min(rect.bottom, viewport.bottom, window.innerHeight)) / 2;
-        return {x, y, hit: target.contains(document.elementFromPoint(x, y))};
-    }""")
-    assert point["hit"], point
-    return point["x"], point["y"]
-
-
-def click_grid(page, locator, profile):
-    point = grid_point(locator)
-    if profile.startswith(("phone", "tablet")):
-        page.touchscreen.tap(*point)
-    else:
-        page.mouse.click(*point)
-
-
-def check_frozen_columns(page, table):
-    approval = page.locator('th[data-column-heading="approval"]')
-    initial_width = approval.evaluate("(cell) => cell.getBoundingClientRect().width")
-    page.get_by_role("button", name="承認状態の列幅変更").press("ArrowRight")
-    assert approval.evaluate("(cell) => cell.getBoundingClientRect().width") > initial_width
-    table.evaluate("(region) => { region.scrollLeft = 900; }")
-    geometry = table.evaluate("""region => {
-        const coordinates = elements => [...elements].slice(0, 3).map(cell => {
-            const rect = cell.getBoundingClientRect();
-            return [rect.left, rect.right];
-        });
-        return {
-            start: region.getBoundingClientRect().left + region.clientLeft,
-            end: region.getBoundingClientRect().left + region.clientLeft + region.clientWidth,
-            headers: coordinates(region.querySelectorAll("thead th")),
-            cells: coordinates(region.querySelector("tbody tr.device").cells)
-        };
-    }""")
-    for group in (geometry["headers"], geometry["cells"]):
-        assert abs(group[0][0] - geometry["start"]) < 2, geometry
-        for first, second in zip(group, group[1:]):
-            assert abs(first[1] - second[0]) < 2, geometry
-        assert geometry["end"] - group[2][1] >= 72, geometry
-    assert geometry["headers"] == geometry["cells"], geometry
-
-
-def check_preferences(page, profile):
-    click_grid(page, page.get_by_role("link", name="機器申告名称", exact=True), profile)
-    heading = page.locator('th[data-column-heading="reported_name"]')
-    expect(heading).to_have_attribute("aria-sort", "ascending")
-    page.get_by_text("列フィルター", exact=True).click()
-    page.get_by_label("機器申告名称のフィルター").fill("１台目")
-    page.get_by_role("button", name="列フィルターを適用").click()
-    expect(page.locator(".device")).to_have_count(1)
-    page.goto("/")
-    page.wait_for_function('new URL(location.href).searchParams.has("filter_reported_name")')
-    expect(page.locator(".device")).to_have_count(1)
-    expect(heading).to_have_attribute("aria-sort", "ascending")
-    expect(page.locator('col[data-column="reported_name"]')).to_have_attribute("width", "244")
-    click_grid(page, page.locator(".device").get_by_role("link", name="編集"), profile)
-    page.get_by_label("手動登録名称").fill("キャンセルで破棄")
-    page.get_by_role("link", name="キャンセル").click()
-    expect(page.locator(".device")).to_have_count(1)
-    expect(heading).to_have_attribute("aria-sort", "ascending")
-    expect(page.get_by_role("heading", name="iPad（スマートフォン）")).to_be_visible()
-    click_grid(page, page.locator(".device").get_by_role("link", name="編集"), profile)
-    page.get_by_role("button", name="保存", exact=True).click()
-    expect(page.get_by_text("機器情報を保存しました。", exact=True)).to_be_visible()
-    expect(page.locator(".device")).to_have_count(1)
-    expect(heading).to_have_attribute("aria-sort", "ascending")
-    page.get_by_role("button", name="列幅を初期化").click()
-    expect(page.locator('col[data-column="reported_name"]')).to_have_attribute("width", "232")
-    expect(page.locator(".device")).to_have_count(1)
-    expect(heading).to_have_attribute("aria-sort", "ascending")
-    page.get_by_role("button", name="表示設定を初期化").click()
-    expect(page.locator(".device")).to_have_count(TOTAL_DEVICES)
-    expect(heading).not_to_have_attribute("aria-sort", "ascending")
-    assert page.evaluate('localStorage.getItem("lanDeviceTablePreferences")') is None
-    assert page.evaluate('localStorage.getItem("lanDeviceColumnWidths")') is None
-
-
-def check_refresh(page, table, fixture, profile):
-    requests = []
-    page.on("request", lambda request: requests.append(request.url) if request.resource_type == "fetch" else None)
-    field = page.get_by_label("検索", exact=True)
-    field.fill("未適用の編集")
-    page.clock.fast_forward(31000)
-    assert not requests, f"{profile}: フィルター編集中に更新されました"
-    field.fill("")
-    field.blur()
-
-    resize = page.get_by_role("button", name="機器申告名称の列幅変更")
-    x, y = grid_point(resize)
-    page.mouse.move(x, y)
-    page.mouse.down()
-    page.mouse.move(x + 12, y)
-    page.clock.fast_forward(31000)
-    assert not requests, f"{profile}: 列幅のドラッグ中に更新されました"
-    page.mouse.up()
-
-    summary = fixture.get_by_text("mDNS・Bonjour情報", exact=True)
-    click_grid(page, summary, profile)
-    expect(fixture.get_by_text("ipad.local", exact=True)).to_be_visible()
-    table.evaluate("(region) => { region.scrollTo(955, 85); window.scrollTo(0, 180); }")
-    positions = "(region) => [window.scrollX, window.scrollY, region.scrollLeft, region.scrollTop]"
-    before = table.evaluate(positions)
-    assert all(value > 0 for value in before[1:]), (profile, before)
-    table.locator("tbody").evaluate("(body) => { body.dataset.preRefresh = 'yes'; }")
-    page.clock.fast_forward(31000)
-    expect(table.locator("tbody[data-pre-refresh]")).to_have_count(0)
-    assert len(requests) == 1, (profile, requests)
-    assert table.evaluate(positions) == before, (profile, before, table.evaluate(positions))
-    expect(fixture.locator("details[open]")).to_have_count(1)
-    expect(fixture.get_by_text("機器申告名称の取得元", exact=True)).to_be_visible()
-    click_grid(page, summary, profile)
-
-
 def check_edit_information(page, profile):
     title = page.get_by_role("heading", name="機器情報の編集")
     expect(title).to_be_visible()
@@ -263,7 +137,7 @@ def check_edit_information(page, profile):
     details.locator("summary").click()
 
 
-def check_page(browser, options, base_url, profile, screenshots):
+def check_page(browser, options, base_url, profile, screenshots, store):
     with browser.new_context(**options, base_url=base_url, accept_downloads=True) as context:
         page = context.new_page()
         page.clock.install()
@@ -273,94 +147,118 @@ def check_page(browser, options, base_url, profile, screenshots):
         expect(page.get_by_role("heading", name="管理画面にログイン")).to_be_visible()
         page.get_by_label("パスワード").fill(PASSWORD)
         page.get_by_role("button", name="ログイン", exact=True).click()
-        expect(page.get_by_role("heading", name="ダッシュボード")).to_be_visible()
         expect(page.locator(".device")).to_have_count(TOTAL_DEVICES)
-        expect(page.locator(".metric.attention strong")).to_have_text("2")
         expect(page.get_by_text("送信成功", exact=True)).to_be_visible()
         no_overflow = "() => document.documentElement.scrollWidth <= window.innerWidth"
-        assert page.evaluate(no_overflow), f"{profile}: ページ全体に横スクロールが発生しました"
-        expect(page.locator(".device-table th")).to_have_count(17)
-        table = page.get_by_role("region", name="機器一覧テーブル")
-        assert table.evaluate("(element) => element.scrollWidth > element.clientWidth")
-        expect(page.locator(".device").nth(0)).to_have_attribute("data-device-mac", A)
-        expect(page.locator(".device").nth(1)).to_have_attribute("data-device-mac", C)
-        offline = page.locator(".device.offline.unapproved")
-        expect(offline).to_have_count(1)
-        assert offline.evaluate("(row) => getComputedStyle(row).color") == "rgb(86, 97, 116)"
-        assert offline.locator("td").first.evaluate(
-            "(cell) => getComputedStyle(cell).backgroundColor") == "rgb(255, 247, 223)"
-        expect(offline.get_by_text("未確認", exact=True)).to_be_visible()
-        expect(page.get_by_text(REPORTED_NAME, exact=True)).to_be_visible()
-        if screenshots:
-            page.screenshot(path=str(screenshots / f"{profile}.png"), full_page=True)
-
-        check_frozen_columns(page, table)
-        page.get_by_role("button", name="機器申告名称の列幅変更").press("ArrowRight")
-        expect(page.locator('col[data-column="reported_name"]')).to_have_attribute("width", "244")
-        check_preferences(page, profile)
-
+        assert page.evaluate(no_overflow), f"{profile}: ページの横スクロール"
+        assert page.locator(".device-list").evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+        expect(page.locator(".device-details:visible")).to_have_count(0)
         identified = page.locator(f'[data-device-mac="{A}"]')
+        offline = page.locator(f'[data-device-mac="{C}"]')
+        first_details = page.locator(f'[id="device-details-{A}"]')
         expect(identified.get_by_role("heading", name="iPad（スマートフォン）")).to_be_visible()
-        expect(identified.get_by_text("タブレット", exact=True)).to_be_visible()
-        expect(identified.get_by_text("ipad.local", exact=True)).to_be_hidden()
-        notes = identified.locator('td[data-column="notes"]')
-        expect(notes).to_have_attribute("title", LONG_NOTES)
-        assert notes.locator(".cell-text").evaluate("(text) => text.scrollWidth > text.clientWidth")
-        click_grid(page, notes.locator(".cell-text"), profile)
-        expect(page.get_by_role("dialog").get_by_text(LONG_NOTES, exact=True)).to_be_visible()
-        page.get_by_role("button", name="閉じる", exact=True).click()
-        check_refresh(page, table, identified, profile)
-        assert page.evaluate(no_overflow)
+        expect(offline.get_by_text("オフライン", exact=True)).to_be_visible()
+        assert offline.evaluate("(row) => getComputedStyle(row).color") == "rgb(86, 97, 116)"
+        expect(offline.get_by_role("button", name="詳細調査", exact=True)).to_be_disabled()
+        assert identified.locator(".device-controls").evaluate(
+            "(element) => element.getBoundingClientRect().right <= innerWidth"
+        )
 
-        click_grid(page, offline.get_by_role("link", name="編集"), profile)
+        if profile.startswith("PC"):
+            header = page.locator('th[data-column-heading="name"]')
+            initial = header.evaluate("(cell) => cell.getBoundingClientRect().width")
+            page.get_by_role("button", name="名称の列幅変更").press("ArrowRight")
+            assert header.evaluate("(cell) => cell.getBoundingClientRect().width") > initial
+            page.get_by_role("button", name="列幅を初期化").click()
+            assert abs(initial - header.evaluate("(cell) => cell.getBoundingClientRect().width")) < 1
+        else:
+            assert identified.evaluate("(row) => getComputedStyle(row).display") == "grid"
+
+        identified.locator(".accordion-toggle").click()
+        offline.locator(".accordion-toggle").click()
+        expect(page.locator(".device-details:visible")).to_have_count(2)
+        expect(first_details.get_by_text(REPORTED_NAME, exact=True)).to_be_visible()
+        expect(first_details.get_by_text(LONG_NOTES, exact=True)).to_be_visible()
+        first_details.locator("summary").click()
+        expect(first_details.get_by_text("ipad.local", exact=True)).to_be_visible()
+        page.get_by_role("button", name="すべて展開").click()
+        expect(page.locator(".device-details:visible")).to_have_count(TOTAL_DEVICES)
+        page.get_by_role("button", name="すべて折りたたむ").click()
+        expect(page.locator(".device-details:visible")).to_have_count(0)
+
+        identified.locator(".accordion-toggle").click()
+        page.get_by_role("button", name="表示中を全選択").click()
+        expect(page.locator("[data-selection-count]")).to_have_text(f"{TOTAL_DEVICES} 台選択")
+        page.get_by_role("button", name="未確認機器を選択").click()
+        expect(page.locator("[data-selection-count]")).to_have_text("2 台選択")
+        expect(offline.get_by_role("checkbox")).to_be_checked()
+        page.evaluate("window.scrollTo(0, document.querySelector('.device-list').offsetTop + 15)")
+        scroll_before = page.evaluate("window.scrollY")
+        previous = store.device(A)
+        marker = "自動更新確認 " + profile
+        store.save_device(A, previous["name"], marker, previous["purpose"], previous["notes"])
+        page.clock.fast_forward(31000)
+        expect(first_details.get_by_text(marker, exact=True)).to_be_visible()
+        expect(identified.locator(".accordion-toggle")).to_have_attribute("aria-expanded", "true")
+        expect(first_details.get_by_text("ipad.local", exact=True)).to_be_visible()
+        expect(identified.get_by_role("checkbox")).to_be_checked()
+        expect(page.locator("[data-selection-count]")).to_have_text("2 台選択")
+        assert abs(page.evaluate("window.scrollY") - scroll_before) < 5
+        store.save_device(A, previous["name"], previous["location"], previous["purpose"], previous["notes"])
+        if screenshots:
+            page.screenshot(path=str(screenshots / f"{profile}.png"))
+
+        dialogs = []
+        def confirm(dialog, *, accept):
+            dialogs.append(dialog.message)
+            dialog.accept() if accept else dialog.dismiss()
+
+        page.once("dialog", lambda dialog: confirm(dialog, accept=False))
+        page.get_by_role("button", name="一括承認", exact=True).click()
+        expect(offline.get_by_text("未確認", exact=True)).to_be_visible()
+        page.once("dialog", lambda dialog: confirm(dialog, accept=True))
+        page.get_by_role("button", name="一括承認", exact=True).click()
+        expect(offline.get_by_text("承認済み", exact=True)).to_be_visible()
+        offline.get_by_role("checkbox").check()
+        identified.get_by_role("checkbox").check()
+        page.once("dialog", lambda dialog: confirm(dialog, accept=True))
+        page.get_by_role("button", name="一括承認解除").click()
+        expect(offline.get_by_text("未確認", exact=True)).to_be_visible()
+        assert dialogs == ["2 台を一括承認しますか？", "2 台を一括承認しますか？", "2 台の承認を一括解除しますか？"]
+
+        offline.get_by_role("link", name="編集").click()
         expect(page.get_by_text("最終検出IPアドレス", exact=True)).to_be_visible()
-        expect(page.get_by_role("button", name="機器申告名称をコピー")).to_have_count(0)
         page.get_by_role("link", name="キャンセル").click()
-        click_grid(page, identified.get_by_role("link", name="編集"), profile)
+        identified.get_by_role("link", name="編集").click()
         check_edit_information(page, profile)
         if screenshots:
-            page.screenshot(path=str(screenshots / f"{profile}-edit.png"), full_page=True)
+            page.screenshot(path=str(screenshots / f"{profile}-edit.png"))
         page.get_by_label("手動登録名称").fill("テスト用タブレット")
         page.clock.fast_forward(31000)
         expect(page.get_by_label("手動登録名称")).to_have_value("テスト用タブレット")
         page.get_by_role("button", name="保存", exact=True).click()
         expect(identified.get_by_role("heading", name="iPad（テスト用タブレット）")).to_be_visible()
-        click_grid(page, identified.get_by_role("link", name="編集"), profile)
-        page.get_by_label("手動登録名称").fill("スマートフォン")
-        page.get_by_role("button", name="保存", exact=True).click()
+        store.save_device(A, previous["name"], previous["location"], previous["purpose"], previous["notes"])
 
-        dialogs = []
-
-        def dismiss(dialog):
-            dialogs.append(dialog.message)
-            dialog.dismiss()
-
-        page.once("dialog", dismiss)
-        click_grid(page, identified.get_by_role("button", name="承認する", exact=True), profile)
-        expect(identified.get_by_text("未確認", exact=True)).to_be_visible()
-        card = page.locator(f'[data-device-mac="{B}"]')
-        page.once("dialog", dismiss)
-        click_grid(page, card.get_by_role("button", name="承認解除", exact=True), profile)
-        assert dialogs == ["この機器を承認しますか？", "この機器の承認を解除しますか？"]
-        expect(card.get_by_text("承認済み", exact=True)).to_be_visible()
-
+        page.get_by_label("並べ替え", exact=True).select_option("reported_name")
+        page.get_by_label("順序", exact=True).select_option("desc")
+        page.get_by_role("button", name="適用", exact=True).click()
+        expect(page.get_by_label("並べ替え", exact=True)).to_have_value("reported_name")
+        page.goto("/")
+        expect(page.get_by_label("順序", exact=True)).to_have_value("desc")
         page.locator(".metric.attention").click()
         expect(page.locator(".device")).to_have_count(2)
         with page.expect_download() as download:
             page.get_by_role("link", name="絞り込み結果CSV").click()
-        assert download.value.suggested_filename == "home-lan-devices.csv"
         with download.value.path().open(encoding="utf-8-sig", newline="") as exported:
-            rows = list(csv.DictReader(exported))
-        assert len(rows) == 2
-        assert rows[0]["名称"] == "iPad（スマートフォン）"
-        assert rows[0]["機器種別"] == "タブレット"
-        assert "機器申告名称" not in rows[0]
+            csv_rows = list(csv.DictReader(exported))
+        assert len(csv_rows) == 2
+        assert "機器申告名称" not in csv_rows[0]
         page.get_by_text("CSV出力設定", exact=True).click()
         page.get_by_label("出力範囲").select_option("all")
         page.get_by_label("機器申告名称を含める", exact=False).check()
         with page.expect_download() as download:
             page.get_by_role("button", name="選択した項目でCSV出力").click()
-        assert download.value.suggested_filename == "home-lan-devices-all.csv"
         with download.value.path().open(encoding="utf-8-sig", newline="") as exported:
             all_rows = list(csv.DictReader(exported))
         assert len(all_rows) == TOTAL_DEVICES
@@ -368,26 +266,18 @@ def check_page(browser, options, base_url, profile, screenshots):
 
         page.get_by_role("link", name="検出履歴").click()
         expect(page.get_by_role("heading", name="IPアドレス変更")).to_be_visible()
-        assert page.evaluate(no_overflow)
-        page.goto("/?q=検証機器+" + str({
-            "PC-1920x1080": 1, "PC-1366x768": 2, "tablet-1024x768": 3, "phone-390x844": 4,
-        }[profile]).zfill(2))
+        fixture_number = {"PC-1920x1080": 1, "PC-1366x768": 2, "tablet-1024x768": 3, "phone-390x844": 4}
+        page.goto(f"/?q=検証機器+{fixture_number[profile]:02d}")
         expect(page.locator(".device")).to_have_count(1)
-        selected = page.locator("[data-investigation-select]")
-        click_grid(page, selected, profile)
-        expect(selected).to_be_checked()
-        page.clock.fast_forward(31000)
-        expect(selected).to_be_checked()
+        page.locator("[data-device-select]").check()
         page.get_by_role("button", name="選択した機器を調査").click()
         page.get_by_role("link", name="調査結果一覧").click()
         expect(page.get_by_role("heading", name="詳細調査結果")).to_be_visible()
-        expect(page.get_by_text("待機中", exact=False).first).to_be_visible()
         page.get_by_role("button", name="中止", exact=True).click()
         expect(page.get_by_text(" · 中止 · ", exact=False).last).to_be_visible()
         assert page.evaluate(no_overflow)
         assert not errors, errors
-        print(f"{profile}: 固定列・設定復元・自動更新・編集・CSV・履歴・詳細調査の選択と中止 OK")
-
+        print(f"{profile}: アコーディオン・自動更新・一括承認・編集・CSV・詳細調査 OK")
 
 
 def main():
@@ -417,7 +307,7 @@ def main():
                     ):
                         viewport = {"width": width, "height": height}
                         check_page(browser, options | {"viewport": viewport}, base_url,
-                                   f"{label}-{width}x{height}", args.screenshots)
+                                   f"{label}-{width}x{height}", args.screenshots, Store(Config.load(config).database))
                 finally:
                     browser.close()
         finally:

@@ -2,6 +2,9 @@
 
 ## 未リリース
 
+- 機器一覧をアコーディオンに変更し、操作を左端に集約。モバイル表示、自動更新時の状態保持、一括承認・承認解除に対応。
+- 今回の識別結果と過去の取得情報を分離し、プロトコル別の結果と診断を表示。TCP の接続確認だけの場合も「一部取得」と表示。
+- Shift_JIS 系の UPnP デバイス記述と BUFFALO のメーカー表記に対応。製品名称・型式を一覧、編集、詳細、CSV に反映。
 - Amazon 機器の手動調査で、Spotify Connect の CPath が見つからない場合に `/spotifyConnect` と `/spotifyzc` を試行。SSDP の検索に `ssdp:all`、WFADevice、手動調査時のユニキャストを追加し、重複するデバイス記述の取得を抑制。
 - NetBIOS、SSDP・UPnP、Spotify Connect、HTTP から機器情報を取得。BUFFALO LT-V200、WSR-1166DHPL/WSR-1166DHPL2、Echo Dot の実機応答形式に対応。
 - 調査前後の ARP による MAC 照合、取得元別の根拠の保存、型式が矛盾した場合の保留を追加。Spotify Connect の広告がない Amazon 製機器では、手動調査に限り TCP 4070 の接続確認後に固定の getInfo パスを試行。

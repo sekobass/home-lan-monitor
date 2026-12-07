@@ -79,6 +79,8 @@ MAKERS = {
     "raspberry pi foundation": "Raspberry Pi", "raspberry pi ltd": "Raspberry Pi",
     "netgear": "NETGEAR", "netgear inc.": "NETGEAR", "netgear inc": "NETGEAR",
     "buffalo": "BUFFALO", "buffalo inc.": "BUFFALO", "buffalo inc": "BUFFALO",
+    "buffalo technology": "BUFFALO", "buffalo technology inc.": "BUFFALO",
+    "buffalo technology (usa) inc.": "BUFFALO", "melco inc.": "BUFFALO",
     "tp-link": "TP-Link", "tp-link technologies co. ltd.": "TP-Link",
     "tp-link corporation limited": "TP-Link", "switchbot": "SwitchBot", "irobot": "iRobot",
     "irobot corporation": "iRobot", "tuya": "Tuya", "tuya smart": "Tuya",

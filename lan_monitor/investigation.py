@@ -2,12 +2,15 @@
 
 import ipaddress
 import logging
+import os
+import socket
 import sqlite3
 import threading
 import time
 
 from .lan_probe import (
-    Endpoint, Evidence, ProbeError, get_http, open_tcp, parse_description, parse_http, parse_spotify,
+    Endpoint, Evidence, HTTPResponseError, InterfaceBindError, ProbeError,
+    get_http, open_tcp, parse_description, parse_http, parse_spotify,
     private_address, query_netbios, remaining, ssdp_search,
 )
 from .oui import locally_administered, lookup
@@ -20,7 +23,16 @@ SOURCE_LABELS = {
     "netbios": "NetBIOS", "upnp": "UPnP・SSDP", "spotify": "Spotify Connect",
     "http": "HTTP", "tcp": "TCP 接続確認",
 }
-STATE_LABELS = {"queued": "待機中", "running": "調査中", "complete": "完了", "failed": "失敗", "canceled": "中止"}
+STATE_LABELS = {"uninvestigated": "未調査", "queued": "待機中", "running": "調査中",
+                "identified": "識別成功", "partial": "一部取得", "no_response": "応答なし",
+                "excluded": "対象外", "error": "調査エラー", "canceled": "中止"}
+PROTOCOL_LABELS = {
+    "arp_before": "事前ARP照合", "mdns": "mDNS・Bonjour", "netbios": "NetBIOS", "ssdp": "SSDP マルチキャスト",
+    "ssdp_unicast": "SSDP ユニキャスト", "upnp": "UPnP XML", "spotify": "Spotify Connect",
+    "http": "HTTP", "tcp": "TCP 接続", "arp_after": "保存前ARP照合",
+}
+PROTOCOL_STATES = {"success": "取得成功", "no_response": "応答なし", "timeout": "タイムアウト",
+                   "refused": "接続拒否", "invalid": "有効な情報なし", "skipped": "未実施", "error": "処理エラー"}
 IDENTITY_KEYS = ("maker", "name", "model", "kind")
 MANUAL_TCP_PORTS = (80, 443, 445, 631)
 SPOTIFY_FALLBACK = (Endpoint(4070, "/spotifyConnect"), Endpoint(4070, "/spotifyzc"))
@@ -118,6 +130,8 @@ class Investigator:
         self.thread = threading.Thread(target=self.run, name="lan-investigation", daemon=True)
 
     def __enter__(self):
+        LOGGER.info("詳細調査開始 uid=%d SO_BINDTODEVICE=%s 通信上限=9秒",
+                    os.geteuid(), hasattr(socket, "SO_BINDTODEVICE"))
         self.thread.start()
         return self
 
@@ -125,11 +139,13 @@ class Investigator:
         self.stop.set()
         self.thread.join()
 
-    def publish(self, owners, profiles, new_macs, paths=None):
+    def publish(self, owners, profiles, new_macs, paths=None, *, mdns_error=None):
         paths = paths or {}
         owners = {ip: mac for ip, mac in owners.items()
                   if mac in paths and private_address(ip) and ipaddress.IPv4Address(ip) in self.config.network}
-        self.snapshot = (owners, profiles, new_macs, self.clock(), paths)
+        self.snapshot = (owners, profiles, new_macs, self.clock(), paths, mdns_error)
+        LOGGER.info("詳細調査の対象を更新 対象IP数=%d インターフェース=%s", len(owners),
+                    ",".join(sorted({paths[mac][0] for mac in owners.values()})) or "なし")
 
     def run(self):
         last_snapshot = None
@@ -150,7 +166,8 @@ class Investigator:
                 LOGGER.warning("詳細調査で一時的な処理エラーが発生しました")
                 if job:
                     try:
-                        self.store.finish_investigation(job, None, self.clock(), [], "一時的に調査を保存できませんでした")
+                        self.store.finish_investigation(job, None, self.clock(), [], "一時的に調査を保存できませんでした",
+                                                        outcome="error")
                     except sqlite3.Error:
                         # Recover running rows on the next worker loop or restart.
                         last_snapshot = None
@@ -159,7 +176,7 @@ class Investigator:
             self.stop.wait(1)
 
     def queue_automatic(self, snapshot):
-        owners, _, new_macs, now, _ = snapshot
+        owners, _, new_macs, now, _, _ = snapshot
         if not owners:
             return
         self.store.recover_investigations()
@@ -169,10 +186,11 @@ class Investigator:
             mac for mac in sorted(set(owners.values()), key=lambda mac: (mac not in new_macs, mac))
             if mac in new_macs or combined_information(profiles.get(mac), None, evidence.get(mac, ()), "")[0]["model"] == UNKNOWN
         ]
-        self.store.enqueue_investigations(eligible, now, manual=False)
+        added = self.store.enqueue_investigations(eligible, now, manual=False)
+        LOGGER.info("自動詳細調査キュー 候補=%d 追加=%d", len(eligible), added)
 
     def execute(self, job, snapshot):
-        owners, profiles, _, _, paths = snapshot
+        owners, profiles, _, scanned_at, paths, mdns_error = snapshot
         mac = job["mac"]
         ipv4s = sorted((ip for ip, owner in owners.items() if owner == mac), key=ipaddress.IPv4Address)
         profile = profiles.get(mac)
@@ -182,27 +200,61 @@ class Investigator:
         endpoints = {address: next(iter(options)) for address, options in advertised.items() if len(options) == 1}
         # Prefer an IP that the same ARP scan correlated with a Spotify advertisement.
         ip = next((ip for ip in ipv4s if ip in endpoints), ipv4s[0] if ipv4s else None)
+        protocols = {}
+
+        def record(stage, status, reason="", info=None, *, at=None):
+            entry = {"status": status, "at": self.clock() if at is None else at, "reason": reason, "info": info or {}}
+            protocols.setdefault(stage, []).append(entry)
 
         def allowed():
             latest = self.snapshot
             return bool(not self.stop.is_set() and ip and latest is not None and latest[0].get(ip) == mac
+                        and latest[4].get(mac) == paths.get(mac)
                         and self.clock() - latest[3] <= self.config.interval + self.config.timeout + 15
                         and self.store.investigation_target(job, ip, self.clock()))
 
         if not allowed():
-            self.store.finish_investigation(job, None, self.clock(), [], "現在の正常な ARP スキャンで対象を確認できません")
+            self.store.finish_investigation(job, None, self.clock(), [],
+                                            "現在の正常な ARP スキャンで対象を確認できません", outcome="excluded")
+            LOGGER.info("詳細調査対象外 mode=%s 理由=有効なARP対応なし", "manual" if job["manual"] else "auto")
             return
         interface, local = paths[mac]
+        LOGGER.info("詳細調査を処理 interface=%s mode=%s 待機秒=%d", interface,
+                    "manual" if job["manual"] else "auto", self.clock() - job["requested_at"])
 
-        def verifies_identity():
-            try:
-                return allowed() and verify_owner(self.config, interface, ip, mac)
-            except ScanError:
+        def verifies_identity(stage):
+            if not allowed():
+                record(stage, "skipped", "調査中に有効な ARP 対応が失われました")
                 return False
+            try:
+                if verify_owner(self.config, interface, ip, mac):
+                    record(stage, "success", info={"インターフェース": interface})
+                    return True
+                record(stage, "no_response", "対象 IP の MAC アドレスが一致しないか応答がありません")
+            except ScanError as exc:
+                message = str(exc)
+                record(stage, "timeout" if "タイムアウト" in message else "error", message)
+                LOGGER.warning("ARP 照合処理失敗 interface=%s stage=%s reason=%s", interface, stage, message)
+                return False
+            return False
 
-        if not verifies_identity():
-            self.store.finish_investigation(job, ip, self.clock(), [], "対象 IP の MAC アドレスを ARP で再確認できません")
+        if not verifies_identity("arp_before"):
+            reason = protocols["arp_before"][-1]
+            self.store.finish_investigation(job, ip, self.clock(), [], "対象 IP の MAC アドレスを ARP で再確認できません",
+                                            protocols=protocols, outcome="error" if reason["status"] == "error" else "excluded")
             return
+        if profile:
+            record("mdns", "success", "同じ ARP スキャンで取得した情報", {
+                label: value for label, value in (
+                    ("製品名称", profile.name), ("型式", profile.model), ("メーカー", profile.maker),
+                    ("公開サービス", "、".join(profile.services)),
+                ) if value and value != UNKNOWN
+            }, at=scanned_at)
+        elif mdns_error:
+            status = "timeout" if "タイムアウト" in mdns_error else "error"
+            record("mdns", status, mdns_error, at=scanned_at)
+        elif self.config.mdns_enabled:
+            record("mdns", "no_response", "同じ ARP スキャンで対象の公開情報が見つかりませんでした", at=scanned_at)
         device = self.store.device(mac)
         saved = self.store.mdns_profile(mac) or {}
         vendor = (lookup(self.config.database, mac) or device["vendor"]) if not locally_administered(mac) else ""
@@ -210,44 +262,77 @@ class Investigator:
         results, failures = [], []
         end = time.monotonic() + 9
 
-        def attempt(label, operation, timeout=1.5):
+        def attempt(stage, operation, timeout=1.5, *, detail="", report=True):
             if not allowed():
+                record(stage, "skipped", "調査中に有効な ARP 対応が失われました")
                 return None
             try:
                 remaining(end)
-                return operation(min(end, time.monotonic() + timeout))
+                result = operation(min(end, time.monotonic() + timeout))
+                if isinstance(result, Evidence):
+                    info = dict(result.details)
+                    info.update({label: value for label, value in (
+                        ("製品名称", result.name), ("型式", result.model), ("メーカー", result.maker),
+                        ("機器申告名称", result.reported_name),
+                    ) if value})
+                    if stage == "upnp" and not result.model:
+                        detail = f"{detail}。有効な型式項目（modelName・modelNumber）がありません"
+                    record(stage, "success", detail, info)
+                elif stage in {"ssdp", "ssdp_unicast"}:
+                    endpoints_found = len(result.get(ip, ()))
+                    record(stage, "success" if endpoints_found else "no_response",
+                           detail, {"対象の記述候補": endpoints_found})
+                elif result:
+                    record(stage, "success", detail)
+                return result
             except TimeoutError:
-                if label:
-                    failures.append(f"{label} タイムアウト")
+                status, reason = "timeout", "応答待ちの上限に達しました"
             except ConnectionRefusedError:
-                if label:
-                    failures.append(f"{label} 接続拒否")
-            except (OSError, ProbeError, ValueError):
-                if label:
-                    failures.append(f"{label} 有効な応答なし")
+                status, reason = "refused", "接続を拒否されました"
+            except InterfaceBindError as exc:
+                status, reason = "error", f"{exc.strerror}（errno={exc.errno}）"
+            except PermissionError:
+                status, reason = "error", "ソケット操作が拒否されました（SO_BINDTODEVICE と systemd の権限を確認）"
+            except OSError as exc:
+                status, reason = "error", f"ソケット処理に失敗しました（errno={exc.errno}）"
+            except HTTPResponseError as exc:
+                status, reason = "invalid", str(exc)
+            except (ProbeError, ValueError):
+                status, reason = "invalid", {
+                    "upnp": "デバイス記述の XML または取得項目が無効です",
+                    "spotify": "getInfo の JSON または取得項目が無効です",
+                }.get(stage, "応答を解析できないか、識別項目がありません")
+            record(stage, status, f"{detail} {reason}".strip())
+            if report:
+                failures.append(f"{PROTOCOL_LABELS[stage]} {PROTOCOL_STATES[status]}")
+            if status == "error":
+                LOGGER.warning("詳細調査通信失敗 interface=%s stage=%s reason=%s", interface, stage, reason)
             return None
 
-        if result := attempt("NetBIOS", lambda deadline: query_netbios(interface, local, ip, deadline), 0.8):
+        if result := attempt("netbios", lambda deadline: query_netbios(interface, local, ip, deadline), 0.8):
             results.append(result)
         if not self.ssdp_cache:
             snapshot_at_start = self.snapshot
-            discovered = attempt("SSDP", lambda deadline: ssdp_search(interface, local, owners, deadline), 1.25)
+            discovered = attempt("ssdp", lambda deadline: ssdp_search(interface, local, owners, deadline), 1.5)
             # Cache even an empty result so batches do not multicast per MAC.
-            if self.snapshot is snapshot_at_start:
-                self.ssdp_cache = {"owners": owners, "endpoints": discovered or {}}
+            if discovered is not None and self.snapshot is snapshot_at_start:
+                self.ssdp_cache = {"owners": owners, "endpoints": discovered}
         descriptions = ()
         if self.ssdp_cache.get("owners", {}).get(ip) == mac:
             descriptions = self.ssdp_cache["endpoints"].get(ip, ())
+            if "ssdp" not in protocols:
+                record("ssdp", "success" if descriptions else "no_response", "同じ ARP スキャンで取得した応答",
+                       {"対象の記述候補": len(descriptions)})
         if not descriptions and job["manual"]:
-            directed = attempt("SSDP ユニキャスト", lambda deadline: ssdp_search(
+            directed = attempt("ssdp_unicast", lambda deadline: ssdp_search(
                 interface, local, owners, deadline, target=ip
             ), 1.25)
             descriptions = directed.get(ip, ()) if directed else ()
         upnp = None
         for description in descriptions:
-            result = attempt("UPnP XML", lambda deadline: parse_description(
+            result = attempt("upnp", lambda deadline: parse_description(
                 get_http(interface, local, ip, description, deadline)[0], description.port
-            ), 0.9)
+            ), 1.25, detail=f"応答元の TCP {description.port} からデバイス記述を取得")
             if result and (upnp is None or result.model):
                 upnp = result
                 if upnp.model:
@@ -264,17 +349,16 @@ class Investigator:
         spotify_options = (spotify,) if spotify else ()
         if (not spotify and job["manual"] and self.snapshot is snapshot
                 and (manufacturer(vendor) == "Amazon" or quality["maker"] == "Amazon")
-                and attempt("4070/TCP", lambda deadline: check_tcp(4070, deadline), 0.7)):
+                and attempt("tcp", lambda deadline: check_tcp(4070, deadline), 0.7, detail="4070/TCP")):
             open_ports.add(4070)
             spotify_options = SPOTIFY_FALLBACK
         spotify_evidence = None
         for option in spotify_options:
             if self.snapshot is not snapshot:
                 break
-            label, timeout = ("Spotify getInfo", 1.5) if spotify else ("", 1.25)
-            result = attempt(label, lambda deadline: parse_spotify(
+            result = attempt("spotify", lambda deadline: parse_spotify(
                 get_http(interface, local, ip, option, deadline, spotify=True)[0], option.port
-            ), timeout)
+            ), 1.5 if spotify else 1.25, detail="mDNS の CPath" if spotify else option.path, report=bool(spotify))
             if result:
                 if result.name or result.model:
                     spotify_evidence = result
@@ -286,14 +370,15 @@ class Investigator:
         if spotify_options and not spotify and not (spotify_evidence and (spotify_evidence.name or spotify_evidence.model)):
             failures.append("Spotify getInfo 有効な製品情報なし")
         if quality["model"] == UNKNOWN and not any(result.model for result in results):
-            if result := attempt("HTTP", lambda deadline: parse_http(
+            if result := attempt("http", lambda deadline: parse_http(
                 *get_http(interface, local, ip, Endpoint(80, "/"), deadline), 80
             )):
                 results.append(result)
         if job["manual"]:
             known_tcp = {result.port for result in results if result.source != "netbios"}
             for port in MANUAL_TCP_PORTS:
-                if port not in known_tcp and attempt("", lambda deadline: check_tcp(port, deadline), 0.25):
+                if port not in known_tcp and attempt("tcp", lambda deadline: check_tcp(port, deadline), 0.25,
+                                                     detail=f"{port}/TCP", report=False):
                     open_ports.add(port)
             unclassified = sorted(open_ports - known_tcp)
             if unclassified:
@@ -301,8 +386,19 @@ class Investigator:
                     "TCP 接続を確認": "、".join(f"{port}/TCP" for port in unclassified),
                     "サービス": "不明（TCP 接続のみ確認）",
                 }))
-        if results and not verifies_identity():
+        outcome = None
+        acquired = any(item["status"] == "success" for stage, attempts in protocols.items()
+                       if stage != "arp_before" for item in attempts)
+        if acquired and not verifies_identity("arp_after"):
             results.clear()
+            for stage, records in protocols.items():
+                if stage != "arp_after":
+                    for item in records:
+                        item["info"] = {}
+            outcome = "error" if protocols["arp_after"][-1]["status"] == "error" else "excluded"
             failures.append("対象 IP の MAC アドレスを ARP で再確認できません")
         message = "、".join(failures) if failures else ("取得完了" if results else "対応サービスの応答なし")
-        self.store.finish_investigation(job, ip, self.clock(), results, message)
+        self.store.finish_investigation(job, ip, self.clock(), results, message, protocols=protocols, outcome=outcome)
+        LOGGER.info("詳細調査終了 interface=%s sources=%s stages=%s", interface,
+                    ",".join(item.source for item in results) or "なし",
+                    ",".join(f"{stage}={records[-1]['status']}" for stage, records in protocols.items()))

@@ -9,7 +9,7 @@
   </div>
 </div>
 <div class="panel investigation-toolbar">
-  <p>待機 {{ counts.queued }} · 調査中 {{ counts.running }} · 完了 {{ counts.complete }} · 失敗 {{ counts.failed }} · 中止 {{ counts.canceled }}</p>
+  <p>待機 {{ counts.queued }} · 調査中 {{ counts.running }} · 識別成功 {{ counts.identified }} · 一部取得 {{ counts.partial }} · 応答なし {{ counts.no_response }} · 対象外 {{ counts.excluded }} · 調査エラー {{ counts.error }} · 中止 {{ counts.canceled }}</p>
   {% if counts.queued or counts.running %}
   <form method="post" action="{{ url_for('cancel_investigation', **filters) }}" data-confirm="待機中と実行中の詳細調査を中止しますか？">
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
@@ -21,9 +21,9 @@
 {% set device = devices.get(job.mac) %}
 <article class="panel investigation-result">
   <h2>{{ device.name or job.mac }}</h2>
-  <p class="sub">{{ job.mac }} · {{ labels[job.state] }} · 受付 {{ job.requested_at|datetime }}（JST）</p>
+  <p class="sub">{{ job.mac }} · {{ labels[job.outcome] }} · 受付 {{ job.requested_at|datetime }}（JST）</p>
   {% for item in evidence.get(job.mac, []) %}
-    {% if item.name or item.model %}<p class="sub">{{ item.name }} {{ item.model }}</p>{% endif %}
+    {% if item.name or item.model %}<p class="sub">保存済み {{ item.name }} {{ item.model }} · {{ item.observed_at|datetime }}（JST）</p>{% endif %}
   {% endfor %}
   {% if job.message %}<p class="sub">{{ job.message }}</p>{% endif %}
   <div class="actions">

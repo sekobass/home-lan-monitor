@@ -105,12 +105,30 @@ CREATE TABLE IF NOT EXISTS device_evidence (
     data TEXT NOT NULL,
     PRIMARY KEY(mac, source)
 );
+CREATE TABLE IF NOT EXISTS investigation_results (
+    mac TEXT PRIMARY KEY REFERENCES device_investigations(mac),
+    finished_at INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    protocols TEXT NOT NULL
+);
 """
 
 # Wait beyond the usual 120-second mDNS address-record TTL after IP reuse.
 MDNS_REASSIGN_DELAY = 300
 CONFIDENCE_RANK = {UNKNOWN: 0, "低": 1, "中": 2, "高": 3}
 IDENTITY_FIELDS = ("name", "maker", "model", "kind")
+
+
+def result_outcome(evidence, protocols, empty="no_response"):
+    mdns_info = next((item["info"] for item in protocols.get("mdns", ()) if item["status"] == "success"), {})
+    if any(item["name"] or item["model"] for item in evidence) or mdns_info.get("製品名称") or mdns_info.get("型式"):
+        return "identified"
+    statuses = {record["status"] for attempts in protocols.values() for record in attempts}
+    if evidence or any(record["status"] == "success" for stage, attempts in protocols.items()
+                       if not stage.startswith("arp_") for record in attempts):
+        return "partial"
+    return "error" if "error" in statuses else empty
+
 
 EVENT_LABELS = {
     "new": "新規機器検出",
@@ -457,13 +475,30 @@ class Store:
     def investigation_data(self, mac=None):
         """Read saved evidence independently of the latest investigation outcome."""
         with self.connection() as db:
+            db.execute("BEGIN")
             condition, params = (" WHERE mac = ?", (mac,)) if mac is not None else ("", ())
-            states = {row["mac"]: dict(row) for row in db.execute("SELECT * FROM device_investigations" + condition, params)}
+            states = {}
+            for row in db.execute(
+                """SELECT j.*, r.outcome, r.protocols FROM device_investigations AS j
+                   LEFT JOIN investigation_results AS r ON j.mac = r.mac
+                       AND j.finished_at = r.finished_at AND j.state IN ('complete', 'failed')"""
+                + (" WHERE j.mac = ?" if mac is not None else ""), params,
+            ):
+                entry = dict(row)
+                entry["protocols"] = json.loads(row["protocols"] or "{}")
+                states[row["mac"]] = entry
             evidence = {}
             for row in db.execute("SELECT * FROM device_evidence" + condition + " ORDER BY source", params):
                 evidence.setdefault(row["mac"], []).append({
                     **json.loads(row["data"]), "observed_at": row["observed_at"],
                 })
+            for key, job in states.items():
+                if not job["outcome"]:
+                    if job["state"] in {"complete", "failed"}:
+                        current = [item for item in evidence.get(key, ()) if item["observed_at"] == job["finished_at"]]
+                        job["outcome"] = result_outcome(current, {}, "error")
+                    else:
+                        job["outcome"] = job["state"]
             return states, evidence
 
     def enqueue_investigations(self, macs, now, manual):
@@ -481,7 +516,7 @@ class Store:
                 if previous and (
                     previous["state"] in {"queued", "running"}
                     or (previous["finished_at"] is not None and
-                        now - previous["finished_at"] < (60 if manual else 86400))
+                        now - previous["finished_at"] < (60 if manual else 900 if previous["state"] == "failed" else 86400))
                 ):
                     continue
                 added += db.execute(
@@ -506,6 +541,7 @@ class Store:
             ).fetchone()
             if job:
                 db.execute("UPDATE device_investigations SET state = 'running' WHERE mac = ?", (job["mac"],))
+                db.execute("DELETE FROM investigation_results WHERE mac = ?", (job["mac"],))
             return job
 
     def recover_investigations(self):
@@ -539,12 +575,19 @@ class Store:
         with self.connection() as db:
             return self._investigation_target(db, job, ip, now)
 
-    def finish_investigation(self, job, ip, now, evidence, message):
+    def finish_investigation(self, job, ip, now, evidence, message, *, protocols=None, outcome=None):
+        protocols = protocols or {}
         with self.connection(write=True) as db:
             if ip and not self._investigation_target(db, job, ip, now):
                 evidence = []
+                protocols = {
+                    stage: [item | {"info": {}} for item in attempts] for stage, attempts in protocols.items()
+                }
+                outcome = "excluded"
                 message = "接続状況または IP と MAC の対応が変わりました"
-            state = "complete" if any(item.source != "tcp" for item in evidence) else "failed"
+            result = outcome or result_outcome([asdict(item) for item in evidence], protocols)
+            # Keep the legacy queue state so the installed schema can be rolled back.
+            state = "complete" if result == "identified" or any(item.source != "tcp" for item in evidence) else "failed"
             changed = db.execute(
                 """UPDATE device_investigations SET state = ?, finished_at = ?, message = ?
                    WHERE mac = ? AND requested_at = ? AND state = 'running'""",
@@ -552,6 +595,13 @@ class Store:
             ).rowcount
             if not changed:
                 return
+            db.execute(
+                """INSERT INTO investigation_results (mac, finished_at, outcome, protocols) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(mac) DO UPDATE SET finished_at = excluded.finished_at,
+                       outcome = excluded.outcome, protocols = excluded.protocols""",
+                (job["mac"], now, result,
+                 json.dumps(protocols, ensure_ascii=False)),
+            )
             for result in evidence:
                 current = asdict(result)
                 prior = db.execute(
@@ -595,17 +645,25 @@ class Store:
             ).rowcount == 1
 
     def approval(self, mac, approved, now):
+        return bool(self.approve_devices([mac], approved, now)[0])
+
+    def approve_devices(self, macs, approved, now):
+        found = changed = 0
         with self.connection(write=True) as db:
-            row = db.execute("SELECT approved FROM devices WHERE mac = ?", (mac,)).fetchone()
-            if row is None:
-                return False
-            if bool(row["approved"]) != approved:
+            for mac in dict.fromkeys(macs):
+                row = db.execute("SELECT approved FROM devices WHERE mac = ?", (mac,)).fetchone()
+                if row is None:
+                    continue
+                found += 1
+                if bool(row["approved"]) == approved:
+                    continue
                 db.execute(
                     "UPDATE devices SET approved = ?, notify_on_return = ? WHERE mac = ?",
                     (int(approved), int(not approved), mac),
                 )
                 self._event(db, now, "approve" if approved else "revoke", mac)
-            return True
+                changed += 1
+        return found, changed
 
     def events(self, kind="", limit=None, before=None):
         with self.connection() as db:

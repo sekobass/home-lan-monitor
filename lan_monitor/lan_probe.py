@@ -1,5 +1,6 @@
 """Bounded read-only discovery protocols for already observed LAN devices."""
 
+import errno
 import io
 import ipaddress
 import json
@@ -31,6 +32,14 @@ PORT_LABELS = {"netbios": "NetBIOS Node Status", "upnp": "UPnP デバイス記�
 
 class ProbeError(Exception):
     """A rejected or unavailable identification response."""
+
+
+class HTTPResponseError(ProbeError):
+    """A fixed diagnostic about the HTTP envelope, without response content."""
+
+
+class InterfaceBindError(OSError):
+    """The socket could not be constrained to the selected local interface."""
 
 
 @dataclass(frozen=True)
@@ -112,8 +121,13 @@ def ssdp_description(packet):
 def bind_socket(sock, interface, local_ip):
     # The same private subnet can be reachable through both Ethernet and Wi-Fi.
     # Bind to the link that provided the successful ARP observation.
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode("ascii") + b"\0")
-    sock.bind((local_ip, 0))
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode("ascii") + b"\0")
+        sock.bind((local_ip, 0))
+    except AttributeError:
+        raise InterfaceBindError(errno.ENOPROTOOPT, "SO_BINDTODEVICE を利用できません") from None
+    except OSError as exc:
+        raise InterfaceBindError(exc.errno, "SO_BINDTODEVICE または送信元 IP の固定に失敗") from None
 
 
 def ssdp_search(interface, local_ip, allowed_ips, deadline, *, target=None):
@@ -279,17 +293,20 @@ def get_http(interface, local_ip, ip, endpoint, deadline, spotify=False):
             sock.sendall(request)
             with HTTPResponse(ResponseSocket(sock, deadline)) as response:
                 response.begin()
-                if response.status != 200 or response.getheader("Content-Encoding", "identity").lower() != "identity":
-                    raise ProbeError
+                if response.status != 200:
+                    raise HTTPResponseError(f"HTTP {response.status}（転送先への接続なし）" if 300 <= response.status < 400
+                                            else f"HTTP {response.status}")
+                if response.getheader("Content-Encoding", "identity").lower() != "identity":
+                    raise HTTPResponseError("許可されていない HTTP Content-Encoding")
                 length = response.length
                 if length is not None and length > HTTP_LIMIT:
-                    raise ProbeError
+                    raise HTTPResponseError("HTTP 本文がサイズ上限を超えています")
                 body = response.read(HTTP_LIMIT + 1)
                 if len(body) > HTTP_LIMIT or (length is not None and len(body) != length):
-                    raise ProbeError
+                    raise HTTPResponseError("HTTP 本文の長さが無効です")
                 return body, response.getheader("Server", "")
     except HTTPException:
-        raise ProbeError from None
+        raise HTTPResponseError("HTTP 応答を解析できません") from None
 
 
 DEVICE_KINDS = {
@@ -350,10 +367,16 @@ def identify(source, port, *, maker="", model="", product="", kind="", reported_
 
 def parse_description(body, port):
     try:
-        # Restrict encoding before inspecting declarations. ElementTree never
-        # retrieves external resources; reject DTDs and entities entirely.
-        text = body.decode("utf-8-sig")
-        if len(body) > HTTP_LIMIT or "\0" in text or re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, flags=re.I):
+        if len(body) > HTTP_LIMIT:
+            raise ProbeError
+        # Decode a limited set of encodings before inspecting XML declarations.
+        if body.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = body.decode("utf-16")
+        else:
+            declaration = re.match(br'<\?xml[^>]{0,200}\bencoding\s*=\s*["\']([a-z0-9_-]+)', body, re.I)
+            encoding = declaration[1].lower() if declaration else b""
+            text = body.decode("cp932" if encoding in {b"shift_jis", b"shift-jis", b"cp932", b"windows-31j"} else "utf-8-sig")
+        if "\0" in text or re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, flags=re.I):
             raise ProbeError
         root = ElementTree.fromstring(text)
     except (UnicodeError, ElementTree.ParseError, ValueError):

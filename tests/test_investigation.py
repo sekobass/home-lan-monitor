@@ -13,7 +13,7 @@ from unittest.mock import ANY, Mock, patch
 
 from lan_monitor.investigation import Investigator, combined_information
 from lan_monitor.lan_probe import (
-    HTTP_LIMIT, SSDP_GROUP, SSDP_WFA, Endpoint, Evidence, ProbeError, get_http, nbns_name, nbns_query,
+    HTTP_LIMIT, SSDP_GROUP, SSDP_WFA, Endpoint, Evidence, HTTPResponseError, ProbeError, get_http, nbns_name, nbns_query,
     parse_description, parse_http, parse_spotify, query_netbios, ssdp_description, ssdp_search,
 )
 from lan_monitor.mdns import Profile, parse_browse
@@ -210,6 +210,13 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 get_http("eth0", SOURCE, TARGET, Endpoint(80, "/"), time.monotonic() + 0.02)
 
+    def test_http_diagnostic_has_status_without_recording_the_header_values(self):
+        response = b"HTTP/1.1 302\r\nLocation: https://sample.example.test/probe-token\r\n\r\n"
+        with self.assertRaises(HTTPResponseError) as error:
+            self.request(response, Endpoint(80, "/"))
+        self.assertIn("HTTP 302", str(error.exception))
+        self.assertNotIn("probe-token", str(error.exception))
+
     def test_spotify_mdns_only_exposes_a_valid_advertised_endpoint_in_memory(self):
         line = '=;eth0;IPv4;Device;_spotify-connect._tcp;local;device.local;192.168.3.170;12345;"CPath=/spotifyzc" "token=sample-secret-value"'
         records = list(parse_browse(line))
@@ -225,7 +232,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(verify_owner(config_at(Path("/unused")), "eth0", TARGET, A))
             self.assertFalse(verify_owner(config_at(Path("/unused")), "eth0", TARGET, B))
         self.assertEqual(run.call_args.args[0],
-                         ["/usr/sbin/arp-scan", "--interface", "eth0", "--retry=1", "--timeout=300", TARGET])
+                         ["/usr/sbin/arp-scan", "--interface", "eth0", "--retry=2", "--timeout=300", TARGET])
 
 
 class InvestigatorTests(unittest.TestCase):
@@ -357,6 +364,8 @@ class InvestigatorTests(unittest.TestCase):
         states, evidence = self.store.investigation_data()
         self.assertEqual(states[A]["state"], "failed")
         self.assertIn("Spotify getInfo", states[A]["message"])
+        self.assertEqual(states[A]["outcome"], "partial")
+        self.assertEqual([row["status"] for row in states[A]["protocols"]["spotify"]], ["invalid", "refused"])
         self.assertEqual(evidence[A][0]["source"], "tcp")
         self.assertIn("サービス", evidence[A][0]["details"])
         self.assertEqual(evidence[A][0]["details"]["TCP 接続を確認"], "443/TCP、4070/TCP")
@@ -538,6 +547,41 @@ class InvestigatorTests(unittest.TestCase):
         status = self.store.investigation_data()[0][A]
         self.assertEqual(status["state"], "failed")
         self.assertIn("SSDP ユニキャスト タイムアウト", status["message"])
+        self.assertEqual(status["outcome"], "no_response")
+
+    def test_bind_permission_error_is_diagnosed_without_leaking_response_data(self):
+        self.scan(observed(A))
+        self.ssdp_search.side_effect = PermissionError(1, "test-secret-body")
+        with self.assertLogs("lan_monitor.investigation", level="WARNING") as log:
+            self.worker.execute(self.start(manual=False), self.worker.snapshot)
+        job = self.store.investigation_data()[0][A]
+        self.assertEqual(job["outcome"], "error")
+        self.assertEqual(job["protocols"]["ssdp"][0]["status"], "error")
+        self.assertIn("SO_BINDTODEVICE", job["protocols"]["ssdp"][0]["reason"])
+        combined = repr(job) + repr(log.output)
+        self.assertNotIn("test-secret-body", combined)
+        self.assertIn("interface=eth0", repr(log.output))
+
+    def test_excluded_before_enrichment_and_reschedule_automatic_failure(self):
+        self.scan(observed(A))
+        self.verify_owner.return_value = False
+        self.worker.execute(self.start(manual=False), self.worker.snapshot)
+        job = self.store.investigation_data()[0][A]
+        self.assertEqual(job["outcome"], "excluded")
+        self.assertEqual(job["protocols"]["arp_before"][0]["status"], "no_response")
+        self.get_http.assert_not_called()
+        self.assertEqual(self.store.enqueue_investigations([A], self.now + 899, False), 0)
+        self.assertEqual(self.store.enqueue_investigations([A], self.now + 900, False), 1)
+
+    def test_fresh_mdns_identification_counts_when_active_probes_do_not_answer(self):
+        profile = Profile({}, (), ("_companion-link._tcp",), "iPad", "Apple", "iPad13,1", "タブレット", "高", ())
+        self.scan(observed(A), {A: profile})
+        self.store.save_mdns_profiles({A: profile}, self.now)
+        self.worker.execute(self.start(), self.worker.snapshot)
+        job = self.store.investigation_data()[0][A]
+        self.assertEqual(job["outcome"], "identified")
+        self.assertEqual(job["protocols"]["mdns"][0]["info"]["型式"], "iPad13,1")
+        self.assertEqual(job["protocols"]["netbios"][0]["status"], "timeout")
 
     def test_migration_existing_sqlite_keeps_device_settings_approval_and_events(self):
         self.scan(observed(A))
