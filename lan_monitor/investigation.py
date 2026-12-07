@@ -23,6 +23,7 @@ SOURCE_LABELS = {
 STATE_LABELS = {"queued": "待機中", "running": "調査中", "complete": "完了", "failed": "失敗", "canceled": "中止"}
 IDENTITY_KEYS = ("maker", "name", "model", "kind")
 MANUAL_TCP_PORTS = (80, 443, 445, 631)
+SPOTIFY_FALLBACK = (Endpoint(4070, "/spotifyConnect"), Endpoint(4070, "/spotifyzc"))
 
 
 def maker_key(value):
@@ -234,12 +235,25 @@ class Investigator:
             # Cache even an empty result so batches do not multicast per MAC.
             if self.snapshot is snapshot_at_start:
                 self.ssdp_cache = {"owners": owners, "endpoints": discovered or {}}
-        description = self.ssdp_cache.get("endpoints", {}).get(ip)
-        if description and self.ssdp_cache.get("owners", {}).get(ip) == mac:
-            if result := attempt("UPnP XML", lambda deadline: parse_description(
+        descriptions = ()
+        if self.ssdp_cache.get("owners", {}).get(ip) == mac:
+            descriptions = self.ssdp_cache["endpoints"].get(ip, ())
+        if not descriptions and job["manual"]:
+            directed = attempt("SSDP ユニキャスト", lambda deadline: ssdp_search(
+                interface, local, owners, deadline, target=ip
+            ), 1.25)
+            descriptions = directed.get(ip, ()) if directed else ()
+        upnp = None
+        for description in descriptions:
+            result = attempt("UPnP XML", lambda deadline: parse_description(
                 get_http(interface, local, ip, description, deadline)[0], description.port
-            )):
-                results.append(result)
+            ), 0.9)
+            if result and (upnp is None or result.model):
+                upnp = result
+                if upnp.model:
+                    break
+        if upnp:
+            results.append(upnp)
         spotify = endpoints.get(ip)
         open_ports = set()
 
@@ -247,17 +261,30 @@ class Investigator:
             with open_tcp(interface, local, ip, port, deadline):
                 return True
 
-        advertised_spotify = "_spotify-connect._tcp" in (profile.services if profile else saved.get("services", ()))
-        if (not spotify and not advertised_spotify and job["manual"]
-                and (manufacturer(vendor) == "Amazon" or quality["maker"] == "Amazon")):
-            if attempt("4070/TCP", lambda deadline: check_tcp(4070, deadline), 0.7):
-                open_ports.add(4070)
-                spotify = Endpoint(4070, "/spotifyzc")
-        if spotify and self.snapshot is snapshot:
-            if result := attempt("Spotify getInfo", lambda deadline: parse_spotify(
-                get_http(interface, local, ip, spotify, deadline, spotify=True)[0], spotify.port
-            )):
-                results.append(result)
+        spotify_options = (spotify,) if spotify else ()
+        if (not spotify and job["manual"] and self.snapshot is snapshot
+                and (manufacturer(vendor) == "Amazon" or quality["maker"] == "Amazon")
+                and attempt("4070/TCP", lambda deadline: check_tcp(4070, deadline), 0.7)):
+            open_ports.add(4070)
+            spotify_options = SPOTIFY_FALLBACK
+        spotify_evidence = None
+        for option in spotify_options:
+            if self.snapshot is not snapshot:
+                break
+            label, timeout = ("Spotify getInfo", 1.5) if spotify else ("", 1.25)
+            result = attempt(label, lambda deadline: parse_spotify(
+                get_http(interface, local, ip, option, deadline, spotify=True)[0], option.port
+            ), timeout)
+            if result:
+                if result.name or result.model:
+                    spotify_evidence = result
+                    break
+                if spotify_evidence is None:
+                    spotify_evidence = result
+        if spotify_evidence:
+            results.append(spotify_evidence)
+        if spotify_options and not spotify and not (spotify_evidence and (spotify_evidence.name or spotify_evidence.model)):
+            failures.append("Spotify getInfo 有効な製品情報なし")
         if quality["model"] == UNKNOWN and not any(result.model for result in results):
             if result := attempt("HTTP", lambda deadline: parse_http(
                 *get_http(interface, local, ip, Endpoint(80, "/"), deadline), 80

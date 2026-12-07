@@ -21,10 +21,10 @@ from .reported_names import safe_reported_name
 PRIVATE_NETWORKS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 HTTP_LIMIT = 128 * 1024
 SSDP_GROUP = ("239.255.255.250", 1900)
-SSDP_REQUEST = (
-    b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n'
-    b'MAN: "ssdp:discover"\r\nMX: 1\r\nST: upnp:rootdevice\r\n\r\n'
-)
+SSDP_WFA = "urn:schemas-wifialliance-org:device:WFADevice:1"
+SSDP_TARGETS = (SSDP_WFA, "upnp:rootdevice", "ssdp:all")
+SSDP_DESCRIPTION_LIMIT = 3
+GENERIC_UPNP_MODELS = {"wfadevice", "wps", "wi-fi protected setup", "upnp", "internetgatewaydevice", "igd"}
 PORT_LABELS = {"netbios": "NetBIOS Node Status", "upnp": "UPnP デバイス記述",
                "spotify": "Spotify Connect", "http": "HTTP"}
 
@@ -87,15 +87,26 @@ def description_endpoint(location):
     return Endpoint(port, path) if path else None
 
 
-def ssdp_location(packet):
+def ssdp_description(packet):
     if len(packet) > 4096:
         return None
     header = packet.decode("ascii", errors="replace").split("\r\n")
     if not header or not re.fullmatch(r"HTTP/1\.[01] 200(?: .*|)", header[0]):
         return None
-    locations = [value.strip() for line in header[1:] for key, sep, value in [line.partition(":")]
-                 if sep and key.lower() == "location"]
-    return description_endpoint(locations[0]) if len(locations) == 1 else None
+    headers = {}
+    for line in header[1:]:
+        if not line:
+            break
+        key, sep, value = line.partition(":")
+        if sep and key.lower() in {"location", "st"}:
+            headers.setdefault(key.lower(), []).append(value.strip())
+    locations = headers.get("location", ())
+    endpoint = description_endpoint(locations[0]) if len(locations) == 1 else None
+    if endpoint:
+        targets = {value.casefold() for value in headers.get("st", ())}
+        if endpoint.path.lower().endswith("/simplecfg.xml") or SSDP_WFA.casefold() in targets:
+            return endpoint, 0
+        return endpoint, 1 if "upnp:rootdevice" in targets else 2
 
 
 def bind_socket(sock, interface, local_ip):
@@ -105,22 +116,36 @@ def bind_socket(sock, interface, local_ip):
     sock.bind((local_ip, 0))
 
 
-def ssdp_search(interface, local_ip, allowed_ips, deadline):
+def ssdp_search(interface, local_ip, allowed_ips, deadline, *, target=None):
+    if target is not None and (target not in allowed_ips or not private_address(target)):
+        raise ProbeError
+    destination = SSDP_GROUP if target is None else (target, SSDP_GROUP[1])
     found = {}
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         bind_socket(udp, interface, local_ip)
-        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip))
-        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-        udp.sendto(SSDP_REQUEST, SSDP_GROUP)
+        if target is None:
+            udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip))
+            udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        for search_type in SSDP_TARGETS:
+            udp.settimeout(remaining(deadline))
+            request = (f'M-SEARCH * HTTP/1.1\r\nHOST: {destination[0]}:{destination[1]}\r\n'
+                       f'MAN: "ssdp:discover"\r\nMX: 1\r\nST: {search_type}\r\n\r\n')
+            udp.sendto(request.encode("ascii"), destination)
         for _ in range(256):
             try:
                 udp.settimeout(remaining(deadline))
                 packet, (source, _) = udp.recvfrom(4097)
             except TimeoutError:
                 break
-            if source in allowed_ips and source not in found and (endpoint := ssdp_location(packet)):
-                found[source] = endpoint
-    return found
+            if (source in allowed_ips and (target is None or source == target)
+                    and (description := ssdp_description(packet))):
+                endpoint, priority = description
+                candidates = found.setdefault(source, {})
+                candidates[endpoint] = min(priority, candidates.get(endpoint, priority))
+    return {
+        source: tuple(sorted(candidates, key=candidates.get)[:SSDP_DESCRIPTION_LIMIT])
+        for source, candidates in found.items()
+    }
 
 
 def nbns_query(transaction):
@@ -344,13 +369,14 @@ def parse_description(body, port):
         fields[key] = safe_value(fields[key])
     if not any(fields.values()):
         raise ProbeError
-    model = fields["modelName"] or fields["modelNumber"]
-    if fields["modelNumber"] and not fields["modelNumber"].isdigit():
-        model = fields["modelNumber"]
-    return identify("upnp", port, maker=fields["manufacturer"], model=model, product=fields["modelName"],
+    models = [fields[key] for key in ("modelNumber", "modelName")
+              if fields[key] and fields[key].casefold() not in GENERIC_UPNP_MODELS]
+    model = models[0] if models else ""
+    product = fields["modelName"] if fields["modelName"] in models else ""
+    return identify("upnp", port, maker=fields["manufacturer"], model=model, product=product,
                     kind=device_kind(fields["deviceType"]), reported_name=fields["friendlyName"],
                     details={key: value for key, value in fields.items() if value},
-                    clues=[fields["modelName"], fields["modelNumber"]])
+                    clues=models)
 
 
 def parse_spotify(body, port):

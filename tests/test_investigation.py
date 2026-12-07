@@ -13,8 +13,8 @@ from unittest.mock import ANY, Mock, patch
 
 from lan_monitor.investigation import Investigator, combined_information
 from lan_monitor.lan_probe import (
-    HTTP_LIMIT, Endpoint, Evidence, ProbeError, get_http, nbns_name, nbns_query,
-    parse_description, parse_http, parse_spotify, query_netbios, ssdp_location, ssdp_search,
+    HTTP_LIMIT, SSDP_GROUP, SSDP_WFA, Endpoint, Evidence, ProbeError, get_http, nbns_name, nbns_query,
+    parse_description, parse_http, parse_spotify, query_netbios, ssdp_description, ssdp_search,
 )
 from lan_monitor.mdns import Profile, parse_browse
 from lan_monitor.monitor import Monitor
@@ -31,8 +31,8 @@ PORT = 52869
 SYNTHETIC_SECRETS = ("sample-secret-value", "fakeAccountId", "sample@example.test", "synthetic-alias-id")
 
 
-def ssdp_packet(location):
-    return f"HTTP/1.1 200 OK\r\nLOCATION: {location}\r\nST: upnp:rootdevice\r\n\r\n".encode()
+def ssdp_packet(location, search_type="upnp:rootdevice"):
+    return f"HTTP/1.1 200 OK\r\nLOCATION: {location}\r\nST: {search_type}\r\n\r\n".encode()
 
 
 def description(model="WSR-1166DHPL2"):
@@ -82,21 +82,57 @@ class ProtocolTests(unittest.TestCase):
 
     def test_ssdp_uses_roster_and_limited_multicast(self):
         packet = ssdp_packet(f"http://192.168.11.100:{PORT}/root.xml")
-        self.assertEqual(ssdp_location(packet), Endpoint(PORT, "/root.xml"))
+        self.assertEqual(ssdp_description(packet), (Endpoint(PORT, "/root.xml"), 1))
         with patch("lan_monitor.lan_probe.socket.socket") as factory:
             udp = factory.return_value.__enter__.return_value
             udp.recvfrom.side_effect = [(packet, ("192.168.3.99", 1900)), (packet, (TARGET, 1900)), TimeoutError]
             self.assertEqual(ssdp_search("eth0", SOURCE, {TARGET}, time.monotonic() + 1),
-                             {TARGET: Endpoint(PORT, "/root.xml")})
+                             {TARGET: (Endpoint(PORT, "/root.xml"),)})
         udp.bind.assert_called_once_with((SOURCE, 0))
         udp.setsockopt.assert_any_call(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-        self.assertTrue(udp.sendto.call_args.args[0].startswith(b"M-SEARCH "))
+        for request, search_type in zip(udp.sendto.call_args_list, (SSDP_WFA, "upnp:rootdevice", "ssdp:all"), strict=True):
+            self.assertTrue(request.args[0].startswith(b"M-SEARCH "))
+            self.assertIn(f"ST: {search_type}\r\n".encode(), request.args[0])
+            self.assertEqual(request.args[1], SSDP_GROUP)
         for value in ("http://8.8.8.8/root.xml", "http://router.example/root.xml", "https://192.168.3.2/",
                       "http://name:secret@192.168.3.2/", "http://192.168.3.2/%2e%2e/root.xml",
                       "http://192.168.3.2//outside", "http://192.168.3.2/root.xml?extra=1",
                       "http://127.0.0.1/root.xml", "http://192.168.3.2:0/root.xml"):
             with self.subTest(value=value):
-                self.assertIsNone(ssdp_location(ssdp_packet(value)))
+                self.assertIsNone(ssdp_description(ssdp_packet(value)))
+
+    def test_ssdp_prioritizes_wfa_and_deduplicates_description_endpoints(self):
+        root = ssdp_packet(f"http://192.168.11.100:{PORT}/root.xml")
+        all_service = ssdp_packet(f"http://{TARGET}:{PORT}/other.xml", "ssdp:all")
+        wfa = ssdp_packet(f"http://192.168.11.100:{PORT}/simplecfg.xml", SSDP_WFA)
+        duplicate = ssdp_packet(f"http://{TARGET}:{PORT}/simplecfg.xml", "ssdp:all")
+        extra = ssdp_packet(f"http://{TARGET}:{PORT}/extra.xml", "ssdp:all")
+        with patch("lan_monitor.lan_probe.socket.socket") as factory:
+            udp = factory.return_value.__enter__.return_value
+            packets = (all_service, root, wfa, duplicate, extra)
+            udp.recvfrom.side_effect = [*((packet, (TARGET, 1900)) for packet in packets), TimeoutError]
+            result = ssdp_search("eth0", SOURCE, {TARGET}, time.monotonic() + 1)
+        self.assertEqual(result[TARGET], (Endpoint(PORT, "/simplecfg.xml"), Endpoint(PORT, "/root.xml"),
+                                          Endpoint(PORT, "/other.xml")))
+
+    def test_ssdp_unicast_queries_only_one_arp_target_and_rejects_other_senders(self):
+        other = "192.168.3.99"
+        wfa = ssdp_packet(f"http://192.168.11.100:{PORT}/simplecfg.xml", SSDP_WFA)
+        with patch("lan_monitor.lan_probe.socket.socket") as factory:
+            udp = factory.return_value.__enter__.return_value
+            udp.recvfrom.side_effect = [(wfa, (other, 1900)), (wfa, (TARGET, 1900)), TimeoutError]
+            self.assertEqual(ssdp_search("eth0", SOURCE, {TARGET, other}, time.monotonic() + 1, target=TARGET),
+                             {TARGET: (Endpoint(PORT, "/simplecfg.xml"),)})
+            sends = udp.sendto.call_args_list
+            self.assertEqual(len(sends), 3)
+            for request in sends:
+                self.assertIn(f"HOST: {TARGET}:1900\r\n".encode(), request.args[0])
+                self.assertEqual(request.args[1], (TARGET, 1900))
+            factory.reset_mock()
+            for address, roster in ((other, {TARGET}), ("8.8.8.8", {"8.8.8.8"})):
+                with self.assertRaises(ProbeError):
+                    ssdp_search("eth0", SOURCE, roster, time.monotonic() + 1, target=address)
+            factory.assert_not_called()
 
     def test_upnp_models_and_xml_rejection(self):
         for model in ("WSR-1166DHPL", "WSR-1166DHPL2"):
@@ -147,6 +183,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn(SYNTHETIC_SECRETS[0], repr(result))
         with self.assertRaises(ProbeError):
             parse_http(b"", "", 80)
+
+    def test_fixed_spotify_paths_send_only_get_info(self):
+        for path in ("/spotifyConnect", "/spotifyzc"):
+            with self.subTest(path=path):
+                _, request = self.request(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                                          Endpoint(4070, path), spotify=True)
+                self.assertTrue(request.startswith(f"GET {path}?action=getInfo HTTP/1.1\r\n".encode()))
 
     def test_http_redirect_errors_size_truncation_and_timeout(self):
         for response in (
@@ -215,7 +258,8 @@ class InvestigatorTests(unittest.TestCase):
 
     def test_stale_location_targets_only_actual_responder_and_saves_safe_evidence(self):
         self.scan(observed(A))
-        self.ssdp_search.return_value = {TARGET: ssdp_location(ssdp_packet(f"http://192.168.11.100:{PORT}/root.xml"))}
+        endpoint, _ = ssdp_description(ssdp_packet(f"http://192.168.11.100:{PORT}/root.xml"))
+        self.ssdp_search.return_value = {TARGET: (endpoint,)}
         self.get_http.side_effect = None
         self.get_http.return_value = (description(), "")
         self.worker.execute(self.start(), self.worker.snapshot)
@@ -224,6 +268,37 @@ class InvestigatorTests(unittest.TestCase):
         states, evidence = self.store.investigation_data()
         self.assertEqual((states[A]["state"], evidence[A][0]["model"]), ("complete", "WSR-1166DHPL2"))
         self.assertEqual(self.verify_owner.call_count, 2)
+
+    def test_manual_ssdp_uses_unicast_on_multicast_miss_and_identifies_both_wfa_models(self):
+        for index, model in enumerate(("WSR-1166DHPL2", "WSR-1166DHPL")):
+            with self.subTest(model=model):
+                if index:
+                    self.now += 61
+                    self.worker.ssdp_cache.clear()
+                    self.ssdp_search.reset_mock()
+                    self.get_http.reset_mock()
+                mac, ip = (A, TARGET) if index == 0 else (B, "192.168.3.187")
+                self.scan(observed(mac))
+                self.ssdp_search.side_effect = [{}, {ip: (Endpoint(PORT, "/simplecfg.xml"), Endpoint(PORT, "/root.xml"))}]
+                xml = description(model).replace(b"urn:schemas-upnp-org:device:InternetGatewayDevice:1", SSDP_WFA.encode())
+                self.get_http.side_effect = [(xml, "")]
+                self.worker.execute(self.start(mac), self.worker.snapshot)
+                self.assertEqual([call.kwargs for call in self.ssdp_search.call_args_list], [{}, {"target": ip}])
+                self.get_http.assert_called_once_with("eth0", SOURCE, ip, Endpoint(PORT, "/simplecfg.xml"), ANY)
+                states, evidence = self.store.investigation_data()
+                self.assertEqual((states[mac]["state"], evidence[mac][0]["model"]), ("complete", model))
+                self.assertEqual(evidence[mac][0]["details"]["deviceType"], SSDP_WFA)
+
+    def test_ssdp_tries_next_description_if_first_has_no_model(self):
+        self.scan(observed(A))
+        options = (Endpoint(PORT, "/simplecfg.xml"), Endpoint(PORT, "/root.xml"), Endpoint(PORT, "/other.xml"))
+        self.ssdp_search.return_value = {TARGET: options}
+        self.get_http.side_effect = [(b"<root><device><modelName>WFADevice</modelName></device></root>", ""),
+                                     (description(), "")]
+        self.worker.execute(self.start(), self.worker.snapshot)
+        self.ssdp_search.assert_called_once()
+        self.assertEqual([call.args[3] for call in self.get_http.call_args_list], list(options[:2]))
+        self.assertEqual(self.store.investigation_data()[1][A][0]["model"], "WSR-1166DHPL2")
 
     def test_no_registration_after_ip_owner_changes_during_investigation(self):
         self.scan(observed(A))
@@ -272,13 +347,13 @@ class InvestigatorTests(unittest.TestCase):
 
     def test_manual_amazon_4070_without_spotify_keeps_service_unknown_on_empty_json(self):
         self.scan({A: Observation({TARGET}, "Amazon Technologies Inc."), **observed(B)})
-        self.get_http.side_effect = [(b"", ""), ConnectionRefusedError]
+        self.get_http.side_effect = [(b"", ""), ConnectionRefusedError, ConnectionRefusedError]
         opened = nullcontext()
         self.open_tcp.side_effect = [opened, ConnectionRefusedError, opened, ConnectionRefusedError, ConnectionRefusedError]
         self.worker.execute(self.start(), self.worker.snapshot)
         self.assertEqual(self.open_tcp.call_args_list[0].args[:4], ("eth0", SOURCE, TARGET, 4070))
-        self.assertEqual(self.get_http.call_args_list[0].args[3], Endpoint(4070, "/spotifyzc"))
-        self.assertTrue(self.get_http.call_args_list[0].kwargs["spotify"])
+        spotify_calls = [call for call in self.get_http.call_args_list if call.kwargs.get("spotify")]
+        self.assertEqual([call.args[3].path for call in spotify_calls], ["/spotifyConnect", "/spotifyzc"])
         states, evidence = self.store.investigation_data()
         self.assertEqual(states[A]["state"], "failed")
         self.assertIn("Spotify getInfo", states[A]["message"])
@@ -292,24 +367,50 @@ class InvestigatorTests(unittest.TestCase):
         self.worker.execute(self.start(B), self.worker.snapshot)
         self.assertEqual(self.store.investigation_data()[0][B]["state"], "failed")
 
+    def test_spotify_fallback_stops_on_first_supported_path_even_with_no_cpath_advertisement(self):
+        profile = Profile({}, (), ("_spotify-connect._tcp",), UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, "低", ())
+        self.scan({A: Observation({TARGET}, "Amazon Technologies Inc.")}, {A: profile})
+        self.open_tcp.side_effect = [nullcontext(), *([ConnectionRefusedError] * 4)]
+        self.get_http.side_effect = [(spotify_response(), "")]
+        self.worker.execute(self.start(), self.worker.snapshot)
+        self.get_http.assert_called_once_with("eth0", SOURCE, TARGET, Endpoint(4070, "/spotifyConnect"), ANY, spotify=True)
+        self.assertEqual(self.store.investigation_data()[1][A][0]["model"], "Echo Dot")
+
+    def test_spotify_fallback_uses_old_path_when_first_response_is_empty(self):
+        self.scan({A: Observation({TARGET}, "Amazon Technologies Inc.")})
+        self.open_tcp.side_effect = [nullcontext(), *([ConnectionRefusedError] * 4)]
+        self.get_http.side_effect = [(b"", ""), (spotify_response(), "")]
+        self.worker.execute(self.start(), self.worker.snapshot)
+        self.assertEqual([call.args[3].path for call in self.get_http.call_args_list], ["/spotifyConnect", "/spotifyzc"])
+        states, evidence = self.store.investigation_data()
+        self.assertNotIn("Spotify getInfo", states[A]["message"])
+        self.assertEqual(evidence[A][0]["model"], "Echo Dot")
+
+    def test_manual_amazon_with_closed_4070_does_not_request_fixed_paths(self):
+        self.scan({A: Observation({TARGET}, "Amazon Technologies Inc.")})
+        self.worker.execute(self.start(), self.worker.snapshot)
+        self.get_http.assert_called_once_with("eth0", SOURCE, TARGET, Endpoint(80, "/"), ANY)
+
     def test_automatic_investigation_never_uses_manual_amazon_fallback(self):
         self.scan({A: Observation({TARGET}, "Amazon Technologies Inc.")})
         with patch("lan_monitor.investigation.open_tcp") as opened:
             self.worker.execute(self.start(manual=False), self.worker.snapshot)
         opened.assert_not_called()
+        self.ssdp_search.assert_called_once()
         self.assertEqual(self.get_http.call_args.args[3], Endpoint(80, "/"))
 
     def test_spotify_worker_uses_advertised_path_and_does_not_persist_it(self):
         profile = Profile({}, (), ("_spotify-connect._tcp",), UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, "低", (),
                           spotify_endpoints=((TARGET, 51234, "/chosen-path"),))
-        self.scan(observed(A), {A: profile})
+        self.scan({A: Observation({TARGET}, "Amazon Technologies Inc.")}, {A: profile})
         self.store.save_mdns_profiles({A: profile}, self.now)
         self.get_http.side_effect = None
         self.get_http.return_value = (spotify_response(), "")
-        self.worker.execute(self.start(manual=False), self.worker.snapshot)
+        self.worker.execute(self.start(), self.worker.snapshot)
         self.get_http.assert_called_once()
         self.assertEqual(self.get_http.call_args.args[:4], ("eth0", SOURCE, TARGET, Endpoint(51234, "/chosen-path")))
         self.assertTrue(self.get_http.call_args.kwargs["spotify"])
+        self.assertNotIn(4070, [call.args[3] for call in self.open_tcp.call_args_list])
         _, evidence = self.store.investigation_data()
         self.assertEqual(evidence[A][0]["reported_name"], "リビング")
         self.assertNotIn("/chosen-path", repr(evidence))
@@ -409,6 +510,34 @@ class InvestigatorTests(unittest.TestCase):
                                  {"running", "queued"})
             finally:
                 release.set()
+
+    def test_unicast_ssdp_timeout_does_not_block_periodic_monitoring(self):
+        self.scan(observed(A))
+        self.assertEqual(self.store.enqueue_investigations([A], self.now, True), 1)
+        waiting, release = threading.Event(), threading.Event()
+
+        def ssdp(*_, target=None):
+            if target is None:
+                return {}
+            waiting.set()
+            release.wait(3)
+            raise TimeoutError
+
+        self.ssdp_search.side_effect = ssdp
+        monitor = Monitor(self.config, NotificationConfig(False), scanner=lambda _: observed(A),
+                          clock=lambda: self.now)
+        with self.worker:
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.now += 300
+                self.assertTrue(monitor.tick())
+                self.assertEqual(self.store.status()["last_scan"], self.now)
+                self.assertEqual(self.store.device(A)["online"], 1)
+            finally:
+                release.set()
+        status = self.store.investigation_data()[0][A]
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("SSDP ユニキャスト タイムアウト", status["message"])
 
     def test_migration_existing_sqlite_keeps_device_settings_approval_and_events(self):
         self.scan(observed(A))

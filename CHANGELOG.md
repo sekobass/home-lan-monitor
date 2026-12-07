@@ -2,6 +2,7 @@
 
 ## 未リリース
 
+- Amazon 機器の手動調査で、Spotify Connect の CPath が見つからない場合に `/spotifyConnect` と `/spotifyzc` を試行。SSDP の検索に `ssdp:all`、WFADevice、手動調査時のユニキャストを追加し、重複するデバイス記述の取得を抑制。
 - NetBIOS、SSDP・UPnP、Spotify Connect、HTTP から機器情報を取得。BUFFALO LT-V200、WSR-1166DHPL/WSR-1166DHPL2、Echo Dot の実機応答形式に対応。
 - 調査前後の ARP による MAC 照合、取得元別の根拠の保存、型式が矛盾した場合の保留を追加。Spotify Connect の広告がない Amazon 製機器では、手動調査に限り TCP 4070 の接続確認後に固定の getInfo パスを試行。
 - 認証付き管理画面で詳細調査を個別・一括で要求、中止できるようにし、進捗、取得結果、失敗理由を表示。定期 ARP と ntfy は別処理で継続。
