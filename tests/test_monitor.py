@@ -234,6 +234,41 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.store.device(A)["online"], 0)
         self.assertIsNone(self.store.status()["scan_error"])
 
+    def test_minute_scans_require_fifteen_successful_misses_for_offline(self):
+        config = replace(self.config, interval=60, mdns_enabled=False)
+        scanner = Mock(return_value=observed(A))
+        monitor = Monitor(config, NotificationConfig(False), scanner=scanner, clock=lambda: self.now)
+        self.assertTrue(monitor.tick())
+        self.now += 59
+        self.assertFalse(monitor.tick())
+        self.now += 1
+        scanner.return_value = {}
+        for misses in range(1, 15):
+            self.assertTrue(monitor.tick())
+            row = self.store.device(A)
+            self.assertEqual((row["online"], row["misses"]), (1, misses))
+            self.now += 60
+        scanner.side_effect = ScanError("模擬スキャン失敗")
+        with self.assertLogs("lan_monitor.monitor"):
+            self.assertTrue(monitor.tick())
+        self.assertEqual(self.store.device(A)["online"], 1)
+        self.assertEqual(self.store.device(A)["misses"], 14)
+        self.now += 60
+        scanner.side_effect = None
+        self.assertTrue(monitor.tick())
+        self.assertEqual(self.store.device(A)["online"], 0)
+        self.assertEqual(len(self.store.events("offline")), 1)
+
+    def test_rapid_manual_scans_do_not_shorten_offline_window(self):
+        self.store.complete_scan(observed(A), self.now, False, interval=60)
+        for elapsed in range(1, 21):
+            self.store.complete_scan({}, self.now + elapsed, False, interval=60)
+        self.assertEqual(self.store.device(A)["online"], 1)
+        self.store.complete_scan({}, self.now + 899, False, interval=60)
+        self.assertEqual(self.store.device(A)["online"], 1)
+        self.store.complete_scan({}, self.now + 900, False, interval=60)
+        self.assertEqual(self.store.device(A)["online"], 0)
+
     def test_persisted_notification_failure_retries_with_backoff_after_restart(self):
         self.apply(A)
         # Set next scan in the future so this exercises notification scheduling.

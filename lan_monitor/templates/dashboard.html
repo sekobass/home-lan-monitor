@@ -132,6 +132,14 @@
     <button class="button" type="button" data-expand-all="false">すべて折りたたむ</button>
     <button class="button" type="button" data-reset-widths hidden>列幅を初期化</button>
   </div>
+  <details class="investigation-help">
+    <summary>調査結果の意味</summary>
+    <dl>
+      {% for key, label in investigation_labels.items() %}
+      <div><dt>{{ label }}</dt><dd>{{ investigation_help[key] }}</dd></div>
+      {% endfor %}
+    </dl>
+  </details>
   <div class="panel device-list" role="region" aria-label="機器一覧テーブル">
     <table class="device-table" role="table">
       <colgroup>{% for key, label in columns %}<col class="device-col-{{ key }}" data-column="{{ key }}">{% endfor %}</colgroup>
@@ -174,12 +182,12 @@
             </div>
           </td>
           {% for key, label in columns[1:] %}
-          <td role="cell" data-column="{{ key }}" data-label="{{ label }}">
+          <td role="cell" data-column="{{ key }}" data-label="{{ label }}"{% if key == 'name' %} title="{{ values.name }}"{% endif %}>
             {% if key == 'approval' %}<span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ values[key] }}</span>
             {% elif key == 'online' %}<span class="badge {{ 'good' if row.online else 'neutral' }}">{{ values[key] }}</span>
-            {% elif key == 'outcome' %}<span class="badge {{ 'good' if outcome == 'identified' else 'warn' if outcome in ['partial', 'error'] else 'neutral' }}">{{ investigation_labels[outcome] }}</span>
+            {% elif key == 'outcome' %}<span class="badge {{ 'good' if outcome == 'identified' else 'warn' if outcome in ['partial', 'error'] else 'neutral' }}" title="{{ investigation_help[outcome] }}">{{ investigation_labels[outcome] }}</span>
             {% elif key == 'name' %}<h3>{{ values.name }}</h3>
-            {% else %}<span{% if key == 'ip' %} class="mono"{% endif %}>{{ values[key] }}</span>
+            {% else %}<span class="device-value{% if key == 'ip' %} mono{% endif %}" title="{{ values[key] }}">{{ values[key] }}</span>
             {% endif %}
           </td>
           {% endfor %}

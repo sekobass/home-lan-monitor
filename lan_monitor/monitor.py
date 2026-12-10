@@ -102,11 +102,13 @@ class Monitor:
                 if self.investigator:
                     self.investigator.publish({}, {}, set())
             else:
-                candidates = self.store.complete_scan(observations, self.clock(), self.notifications.enabled)
-                ownership, _, new_macs = candidates
+                ownership, ignored, new_macs, reconnected = self.store.complete_scan(
+                    observations, self.clock(), self.notifications.enabled,
+                    interval=self.config.interval, offline_after=self.config.offline_after,
+                )
                 LOGGER.info("スキャン完了: %d 台", len(observations))
                 if self.config.mdns_enabled:
-                    mdns_scan = (observations, *candidates)
+                    mdns_scan = (observations, ownership, ignored, new_macs | reconnected)
         notice = None
         if self.notifications.enabled:
             notice = self.store.due_notification(self.clock())
@@ -119,6 +121,7 @@ class Monitor:
         if self.investigator and ownership is not None:
             paths = {mac: device.probe_path for mac, device in observations.items() if device.probe_path}
             self.investigator.publish(ownership, profiles, new_macs, paths,
+                                      reconnected=reconnected,
                                       mdns_error=self.mdns_error if mdns_scan is not None else None)
         return scanned or notice is not None
 

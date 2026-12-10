@@ -21,6 +21,10 @@ class ScanError(Exception):
     """An incomplete scan cannot be used to infer device absence."""
 
 
+class ScanTimeout(ScanError):
+    """A scan process exceeded its deadline."""
+
+
 def normalize_mac(value):
     compact = value.strip().replace("-", ":")
     if re.fullmatch(r"[0-9a-fA-F]{12}", compact):
@@ -84,7 +88,7 @@ def _run(args, timeout, label, allow_vendor_warnings=False):
             encoding="utf-8", errors="replace", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
         )
     except subprocess.TimeoutExpired:
-        raise ScanError(f"{label} がタイムアウトしました") from None
+        raise ScanTimeout(f"{label} がタイムアウトしました") from None
     except OSError:
         raise ScanError(f"{label} を実行できません") from None
     if result.returncode:
@@ -152,12 +156,12 @@ def scan(config):
     return observations
 
 
-def verify_owner(config, interface, ip, mac):
-    """Confirm just this device; these results do not affect monitor state."""
+def verify_owner(config, interface, ip, mac, *, timeout=5):
+    """Return True for a match, False for a different owner, or None for no reply."""
     output = _run(["/usr/sbin/arp-scan", "--interface", interface, "--retry=2", "--timeout=300", ip],
-                  2, "詳細調査の ARP 確認", allow_vendor_warnings=True)
+                  timeout, "詳細調査の ARP 確認", allow_vendor_warnings=True)
     observed = parse_scan(output, config.network)
     matched = set(observed) == {mac} and observed[mac].ips == {ip}
     if not matched:
         LOGGER.info("詳細調査の ARP 照合 interface=%s 結果=%s", interface, "応答なし" if not observed else "MAC不一致")
-    return matched
+    return matched if observed else None

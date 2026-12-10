@@ -20,7 +20,7 @@ from lan_monitor.mdns import Profile, parse_browse
 from lan_monitor.monitor import Monitor
 from lan_monitor.config import NotificationConfig
 from lan_monitor.oui import download_registry, lookup
-from lan_monitor.scanner import Observation, UNKNOWN, verify_owner
+from lan_monitor.scanner import Observation, ScanTimeout, UNKNOWN, verify_owner
 from lan_monitor.store import Store
 
 from .test_monitor import A, B, HOST, config_at, observed
@@ -233,6 +233,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(verify_owner(config_at(Path("/unused")), "eth0", TARGET, B))
         self.assertEqual(run.call_args.args[0],
                          ["/usr/sbin/arp-scan", "--interface", "eth0", "--retry=2", "--timeout=300", TARGET])
+        self.assertEqual(run.call_args.args[1], 5)
 
 
 class InvestigatorTests(unittest.TestCase):
@@ -255,8 +256,9 @@ class InvestigatorTests(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def scan(self, observations, profiles=None):
-        owners, _, new_macs = self.store.complete_scan(observations, self.now, False)
-        self.worker.publish(owners, profiles or {}, new_macs, {mac: ("eth0", SOURCE) for mac in observations})
+        owners, _, new_macs, reconnected = self.store.complete_scan(observations, self.now, False)
+        self.worker.publish(owners, profiles or {}, new_macs, {mac: ("eth0", SOURCE) for mac in observations},
+                            reconnected=reconnected)
         return owners
 
     def start(self, mac=A, manual=True):
@@ -333,6 +335,34 @@ class InvestigatorTests(unittest.TestCase):
         self.assertEqual(states[A]["state"], "failed")
         self.assertIn("再確認", states[A]["message"])
         self.assertNotIn(A, evidence)
+        self.assertEqual(self.verify_owner.call_count, 2)
+
+    def test_arp_retries_transient_timeout_and_no_reply_once_each(self):
+        self.scan(observed(A))
+        self.verify_owner.side_effect = [ScanTimeout("模擬"), True, None, True]
+        self.query_netbios.side_effect = None
+        self.query_netbios.return_value = Evidence("netbios", 137, name="LT-V200", model="LT-V200")
+        self.worker.execute(self.start(), self.worker.snapshot)
+        states, evidence = self.store.investigation_data()
+        self.assertEqual(states[A]["outcome"], "identified")
+        self.assertEqual([item["status"] for item in states[A]["protocols"]["arp_before"]], ["timeout", "success"])
+        self.assertEqual([item["status"] for item in states[A]["protocols"]["arp_after"]], ["no_response", "success"])
+        self.assertEqual(evidence[A][0]["model"], "LT-V200")
+        self.assertEqual([call.kwargs["timeout"] for call in self.verify_owner.call_args_list], [5] * 4)
+
+    def test_cancel_during_verification_suppresses_retry_and_followup(self):
+        self.scan(observed(A))
+        job = self.start()
+
+        def cancel(*args, **kwargs):
+            self.store.cancel_investigations(self.now, A)
+            raise ScanTimeout("模擬")
+
+        self.verify_owner.side_effect = cancel
+        self.worker.execute(job, self.worker.snapshot)
+        self.verify_owner.assert_called_once()
+        self.query_netbios.assert_not_called()
+        self.assertEqual(self.store.investigation_data()[0][A]["state"], "canceled")
 
     def test_cancel_running_and_deduplicate_queue_without_more_requests(self):
         self.scan(observed(A, B))
@@ -491,8 +521,11 @@ class InvestigatorTests(unittest.TestCase):
         self.assertEqual(candidate, [])
 
     def test_batch_worker_wait_does_not_block_arp_or_ntfy(self):
-        self.scan(observed(A, B))
-        self.assertEqual(self.store.enqueue_investigations([A, B], self.now, True), 2)
+        devices = observed(*(f"00:11:22:33:00:{host:02x}" for host in range(1, 61)))
+        for observation in devices.values():
+            observation.probe_path = ("eth0", SOURCE)
+        self.scan(devices)
+        self.assertEqual(self.store.enqueue_investigations(devices, self.now, True), 60)
         started, release = threading.Event(), threading.Event()
 
         def blocked(*_):
@@ -502,12 +535,12 @@ class InvestigatorTests(unittest.TestCase):
 
         self.query_netbios.side_effect = blocked
         sent = Mock(return_value=(None, 0))
-        monitor = Monitor(self.config, NotificationConfig(True), scanner=lambda _: observed(A, B),
+        monitor = Monitor(replace(self.config, interval=60), NotificationConfig(True), scanner=lambda _: devices,
                           sender=sent, clock=lambda: self.now)
         with self.worker:
             try:
                 self.assertTrue(started.wait(2))
-                self.now += 300
+                self.now += 60
                 monitor.investigator = self.worker
                 self.store.begin_monitor(self.now, True)
                 self.store.test_notification(self.now)
@@ -515,8 +548,8 @@ class InvestigatorTests(unittest.TestCase):
                 self.assertEqual(monitor.store.status()["last_scan"], self.now)
                 sent.assert_called_once()
                 self.assertEqual(self.query_netbios.call_count, 1)
-                self.assertEqual(set(self.store.investigation_data()[0][key]["state"] for key in (A, B)),
-                                 {"running", "queued"})
+                states = [item["state"] for item in self.store.investigation_data()[0].values()]
+                self.assertEqual((states.count("running"), states.count("queued")), (1, 59))
             finally:
                 release.set()
 
@@ -568,10 +601,61 @@ class InvestigatorTests(unittest.TestCase):
         self.worker.execute(self.start(manual=False), self.worker.snapshot)
         job = self.store.investigation_data()[0][A]
         self.assertEqual(job["outcome"], "excluded")
-        self.assertEqual(job["protocols"]["arp_before"][0]["status"], "no_response")
+        self.assertEqual(job["protocols"]["arp_before"][0]["status"], "invalid")
         self.get_http.assert_not_called()
-        self.assertEqual(self.store.enqueue_investigations([A], self.now + 899, False), 0)
-        self.assertEqual(self.store.enqueue_investigations([A], self.now + 900, False), 1)
+        self.assertEqual(self.store.enqueue_investigations([A], self.now + 299, False), 0)
+        self.assertEqual(self.store.enqueue_investigations([A], self.now + 300, False), 1)
+
+    def test_reconnecting_unknown_device_preempts_batch_with_a_short_cooldown(self):
+        self.scan(observed(A, B))
+        self.store.finish_investigation(self.start(manual=False), TARGET, self.now, [], "模擬")
+        self.assertEqual(self.store.enqueue_investigations([B], self.now, manual=True), 1)
+        self.now += 15
+        self.scan(observed(B))
+        self.now += 15
+        self.scan(observed(A, B))
+        self.worker.queue_automatic(self.worker.snapshot)
+        self.assertEqual(self.store.investigation_data()[0][A]["state"], "failed")
+        self.now += 15
+        self.scan(observed(B))
+        self.now += 16
+        self.scan(observed(A, B))
+        self.worker.queue_automatic(self.worker.snapshot)
+        job = self.store.claim_investigation(self.now)
+        self.assertEqual((job["mac"], job["priority"]), (A, 1))
+        self.assertEqual(self.store.device(A)["online"], 1)
+        self.assertFalse(self.store.events("online"))
+        self.assertEqual(self.store.investigation_data()[0][B]["state"], "queued")
+
+    def test_auto_limit_and_reserved_slots_keep_new_devices_ahead_of_full_manual_batch(self):
+        batch = [f"00:11:22:33:00:{host:02x}" for host in range(1, 66)]
+        fresh = [f"00:11:22:33:00:{host:02x}" for host in range(100, 106)]
+        self.scan(observed(*batch))
+        self.assertEqual(self.store.enqueue_investigations(batch, self.now, manual=True), 60)
+        self.now += 60
+        self.scan(observed(*batch, *fresh))
+        self.worker.queue_automatic(self.worker.snapshot)
+        states = self.store.investigation_data()[0]
+        self.assertEqual(len(states), 64)
+        self.assertEqual(sum(states.get(mac, {}).get("priority") == 1 for mac in fresh), 4)
+        self.assertEqual(self.store.claim_investigation(self.now)["mac"], fresh[0])
+        self.assertEqual(sum(item["state"] == "running" for item in self.store.investigation_data()[0].values()), 1)
+
+    def test_auto_queue_skips_known_product_even_without_model(self):
+        self.scan(observed(A, B))
+        profile = Profile({}, (), (), "iPad", "Apple", UNKNOWN, "タブレット", "中", ())
+        self.store.save_mdns_profiles({A: profile}, self.now)
+        self.worker.queue_automatic(self.worker.snapshot)
+        self.assertEqual(set(self.store.investigation_data()[0]), {B})
+
+    def test_existing_queue_survives_priority_column_upgrade(self):
+        self.scan(observed(A))
+        self.assertEqual(self.store.enqueue_investigations([A], self.now, manual=True), 1)
+        with self.store.connection(write=True) as database:
+            database.execute("ALTER TABLE device_investigations DROP COLUMN priority")
+        self.store.initialize()
+        job = self.store.claim_investigation(self.now)
+        self.assertEqual((job["mac"], job["manual"], job["priority"]), (A, 1, 0))
 
     def test_fresh_mdns_identification_counts_when_active_probes_do_not_answer(self):
         profile = Profile({}, (), ("_companion-link._tcp",), "iPad", "Apple", "iPad13,1", "タブレット", "高", ())

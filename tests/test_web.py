@@ -76,8 +76,9 @@ class WebTests(unittest.TestCase):
 
     def test_bulk_approval_is_authenticated_idempotent_and_accepts_offline_devices(self):
         token = self.login()
-        for _ in range(3):
-            self.store.complete_scan(observed(A), timestamp(), False)
+        last_seen = self.store.device(B)['last_seen']
+        for interval in (300, 600, 900):
+            self.store.complete_scan(observed(A), last_seen + interval, False)
         self.assertFalse(self.store.device(B)["online"])
         data = {"mac": [A, B, B, "missing"], "action": "approve"}
         self.assertEqual(self.request("/devices/approval", "POST", data).status_code, 400)
@@ -99,7 +100,7 @@ class WebTests(unittest.TestCase):
         devices = observed(A, B, C, extra)
         ips = {mac: next(iter(record.ips)) for mac, record in devices.items()}
         now = timestamp()
-        owners, _, new_macs = self.store.complete_scan(devices, now, False)
+        owners, _, new_macs, _ = self.store.complete_scan(devices, now, False)
         self.store.save_device(B, "既存ルーター", "廊下", "", "")
         profiles = {extra: Profile({}, (), ("_spotify-connect._tcp",), "不明", "不明", "不明", "不明", "低", (),
                                    spotify_endpoints=((ips[extra], 4070, "/spotifyConnect"),))}
@@ -299,8 +300,9 @@ class WebTests(unittest.TestCase):
         self.assertCountEqual(copyable, ["現在のIPアドレス", "MACアドレス", "機器申告名称", "ホスト名"])
 
     def test_edit_marks_offline_ip_as_last_seen_and_missing_fields_as_unknown(self):
-        for index in range(3):
-            self.store.complete_scan(observed(A), timestamp() + index, False)
+        last_seen = self.store.device(B)['last_seen']
+        for interval in (300, 600, 900):
+            self.store.complete_scan(observed(A), last_seen + interval, False)
         self.login()
         edit = self.request(f"/devices/{B}/edit").get_data(as_text=True)
         self.assertIn("<dt>最終検出IPアドレス</dt>", edit)

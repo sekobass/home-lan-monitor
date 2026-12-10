@@ -173,16 +173,20 @@ textarea { resize: vertical; }
 .export-options .export-scope { display: grid; }
 .export-options input { flex-shrink: 0; }
 .accordion-controls { margin: .75rem 0; }
+.investigation-help { margin: 0 0 .65rem; color: var(--muted); font-size: .85rem; }
+.investigation-help summary { cursor: pointer; width: fit-content; color: var(--accent-dark); }
+.investigation-help dl { display: grid; gap: .45rem 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); padding: .65rem 0; }
+.investigation-help dt { font-weight: 650; }
 .device-table {
   width: 100%;
   table-layout: fixed;
   border-spacing: 0;
   font-size: .875rem;
 }
-.device-col-actions { width: 246px; }
-.device-col-approval { width: 91px; }
-.device-col-online { width: 100px; }
-.device-col-outcome { width: 95px; }
+.device-col-actions { width: 258px; }
+.device-col-approval { width: 90px; }
+.device-col-online { width: 104px; }
+.device-col-outcome { width: 104px; }
 .device-table th, .device-table td {
   padding: .55rem .6rem;
   text-align: left;
@@ -195,7 +199,8 @@ textarea { resize: vertical; }
 .device-table th a { color: inherit; }
 .device-table .device.unapproved { background: #fff7df; }
 .device-table .device.offline { color: #566174; }
-.device-table .badge { max-width: 100%; }
+.device-table .badge { max-width: 100%; white-space: nowrap; }
+.device-table .badge::before { flex-shrink: 0; }
 .device-table h3 { font-size: .95rem; }
 .device-table .device-details > td { padding: 1rem 1.2rem; background: #f8fafd; }
 .device-details .device-discovery { margin-top: 1rem; }
@@ -234,6 +239,13 @@ textarea { resize: vertical; }
 .detail-fields { display: grid; gap: .5rem; margin-top: .65rem; }
 .device-actions { gap: .35rem; }
 .device-actions .button { min-height: 34px; padding-inline: .48rem; font-size: .79rem; }
+@media (min-width: 1071px) {
+  .device-table .device { height: 48px; }
+  .device-table .device td { padding: .35rem .48rem; }
+  .device-table .device-actions { flex-wrap: nowrap; gap: .25rem; }
+  .device-table .device-actions form { display: flex; flex: 0 0 auto; }
+  .device-table :is(.device-value, .device h3) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
 .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .86rem; overflow-wrap: anywhere; }
 .muted, .empty { color: var(--muted); }
 .empty { padding: 1.2rem; grid-column: 1 / -1; }

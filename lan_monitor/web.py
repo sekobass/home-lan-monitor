@@ -17,7 +17,7 @@ from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
 from .auth import Auth
-from .investigation import PROTOCOL_LABELS, PROTOCOL_STATES, SOURCE_LABELS, STATE_LABELS, combined_information
+from .investigation import PROTOCOL_LABELS, PROTOCOL_STATES, SOURCE_LABELS, STATE_HELP, STATE_LABELS, combined_information
 from .lan_probe import PORT_LABELS
 from .oui import locally_administered, lookup
 from .scanner import UNKNOWN
@@ -304,7 +304,8 @@ def create_app(config, auth=None):
             column_filters_active=any(key.startswith("filter_") for key in filters),
             profiles=profiles, reported_names=reported_names, mdns_field_labels=MDNS_FIELD_LABELS,
             investigations=investigations, investigation_counts=Counter(item["outcome"] for item in investigations.values()),
-            enhanced_discovery=config.enhanced_discovery, investigation_labels=STATE_LABELS, details=details,
+            enhanced_discovery=config.enhanced_discovery, investigation_labels=STATE_LABELS, investigation_help=STATE_HELP,
+            details=details,
             protocol_labels=PROTOCOL_LABELS, protocol_states=PROTOCOL_STATES, source_labels=SOURCE_LABELS,
             port_labels=PORT_LABELS,
         )
@@ -362,7 +363,7 @@ def create_app(config, auth=None):
                     (not row["approved"] if scope == "unapproved" else combined[row["mac"]]["model"] == UNKNOWN)]
         else:
             abort(400)
-        count = store.enqueue_investigations(macs, timestamp(), manual=True)
+        count = store.enqueue_investigations(macs, timestamp(), manual=True, policy=config.investigation)
         flash(f"{count} 台を詳細調査の待機列に追加しました。" if count else
               "追加できる機器がありません。接続状態、待機列、前回調査からの間隔を確認してください。",
               "success" if count else "info")

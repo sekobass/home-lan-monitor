@@ -37,9 +37,9 @@ class ReportedNameTests(unittest.TestCase):
 
     def scan(self, lines, now, observations=None):
         observations = self.observations if observations is None else observations
-        targets = self.store.complete_scan(observations, now, True)
+        owners, ignored, new_macs, _ = self.store.complete_scan(observations, now, True)
         with patch("lan_monitor.mdns._command", return_value="\n".join(lines)):
-            profiles = discover(self.config, observations, *targets, now)
+            profiles = discover(self.config, observations, owners, ignored, new_macs, now)
         self.store.save_mdns_profiles(profiles, now)
         return profiles
 

@@ -15,7 +15,7 @@ from .lan_probe import (
 )
 from .oui import locally_administered, lookup
 from .products import amazon_friendly_hints, manufacturer, specific_names
-from .scanner import UNKNOWN, ScanError, verify_owner
+from .scanner import UNKNOWN, ScanError, ScanTimeout, verify_owner
 from .store import CONFIDENCE_RANK
 
 LOGGER = logging.getLogger(__name__)
@@ -26,6 +26,17 @@ SOURCE_LABELS = {
 STATE_LABELS = {"uninvestigated": "未調査", "queued": "待機中", "running": "調査中",
                 "identified": "識別成功", "partial": "一部取得", "no_response": "応答なし",
                 "excluded": "対象外", "error": "調査エラー", "canceled": "中止"}
+STATE_HELP = {
+    "uninvestigated": "調査はまだ実行されていません。",
+    "queued": "調査の順番を待っています。",
+    "running": "プロトコルの応答や ARP 照合を確認しています。",
+    "identified": "製品名称または型式を取得しました。",
+    "partial": "製品名称・型式は未確定ですが、公開情報や開放ポートを確認しました。",
+    "no_response": "今回の調査では有効な識別情報を取得できませんでした。",
+    "excluded": "現在の IP と MAC の対応を確認できず、今回の結果を採用できませんでした。",
+    "error": "権限や通信処理などでエラーが発生しました。詳細で理由を確認できます。",
+    "canceled": "待機中または実行中に中止されました。",
+}
 PROTOCOL_LABELS = {
     "arp_before": "事前ARP照合", "mdns": "mDNS・Bonjour", "netbios": "NetBIOS", "ssdp": "SSDP マルチキャスト",
     "ssdp_unicast": "SSDP ユニキャスト", "upnp": "UPnP XML", "spotify": "Spotify Connect",
@@ -36,6 +47,10 @@ PROTOCOL_STATES = {"success": "取得成功", "no_response": "応答なし", "ti
 IDENTITY_KEYS = ("maker", "name", "model", "kind")
 MANUAL_TCP_PORTS = (80, 443, 445, 631)
 SPOTIFY_FALLBACK = (Endpoint(4070, "/spotifyConnect"), Endpoint(4070, "/spotifyzc"))
+ARP_TIMEOUT = 5
+ARP_ATTEMPTS = 2
+PROBE_TIMEOUT = 9
+INVESTIGATION_TIMEOUT = PROBE_TIMEOUT + 2 * ARP_ATTEMPTS * ARP_TIMEOUT
 
 
 def maker_key(value):
@@ -130,8 +145,8 @@ class Investigator:
         self.thread = threading.Thread(target=self.run, name="lan-investigation", daemon=True)
 
     def __enter__(self):
-        LOGGER.info("詳細調査開始 uid=%d SO_BINDTODEVICE=%s 通信上限=9秒",
-                    os.geteuid(), hasattr(socket, "SO_BINDTODEVICE"))
+        LOGGER.info("詳細調査開始 uid=%d SO_BINDTODEVICE=%s 通信上限=%d秒 ARP照合込み上限=%d秒",
+                    os.geteuid(), hasattr(socket, "SO_BINDTODEVICE"), PROBE_TIMEOUT, INVESTIGATION_TIMEOUT)
         self.thread.start()
         return self
 
@@ -139,11 +154,11 @@ class Investigator:
         self.stop.set()
         self.thread.join()
 
-    def publish(self, owners, profiles, new_macs, paths=None, *, mdns_error=None):
+    def publish(self, owners, profiles, new_macs, paths=None, *, mdns_error=None, reconnected=()):
         paths = paths or {}
         owners = {ip: mac for ip, mac in owners.items()
                   if mac in paths and private_address(ip) and ipaddress.IPv4Address(ip) in self.config.network}
-        self.snapshot = (owners, profiles, new_macs, self.clock(), paths, mdns_error)
+        self.snapshot = (owners, profiles, new_macs | set(reconnected), self.clock(), paths, mdns_error)
         LOGGER.info("詳細調査の対象を更新 対象IP数=%d インターフェース=%s", len(owners),
                     ",".join(sorted({paths[mac][0] for mac in owners.values()})) or "なし")
 
@@ -176,20 +191,25 @@ class Investigator:
             self.stop.wait(1)
 
     def queue_automatic(self, snapshot):
-        owners, _, new_macs, now, _, _ = snapshot
+        owners, _, fresh_macs, now, _, _ = snapshot
         if not owners:
             return
         self.store.recover_investigations()
+        policy = self.config.investigation
+        if not policy.auto_limit:
+            return
         profiles = self.store.mdns_profiles()
-        _, evidence = self.store.investigation_data()
-        eligible = [
-            mac for mac in sorted(set(owners.values()), key=lambda mac: (mac not in new_macs, mac))
-            if mac in new_macs or combined_information(profiles.get(mac), None, evidence.get(mac, ()), "")[0]["model"] == UNKNOWN
-        ]
-        added = self.store.enqueue_investigations(eligible, now, manual=False)
+        evidence = self.store.investigation_data()[1]
+        eligible = []
+        for mac in sorted(set(owners.values()), key=lambda mac: (mac not in fresh_macs, mac)):
+            identity = combined_information(profiles.get(mac), None, evidence.get(mac, ()), "")[0]
+            if identity["model"] == UNKNOWN and (identity["name"] == UNKNOWN or CONFIDENCE_RANK[identity["confidence"]] < 2):
+                eligible.append(mac)
+        added = self.store.enqueue_investigations(eligible, now, manual=False, priority=fresh_macs, policy=policy)
         LOGGER.info("自動詳細調査キュー 候補=%d 追加=%d", len(eligible), added)
 
     def execute(self, job, snapshot):
+        deadline = time.monotonic() + INVESTIGATION_TIMEOUT
         owners, profiles, _, scanned_at, paths, mdns_error = snapshot
         mac = job["mac"]
         ipv4s = sorted((ip for ip, owner in owners.items() if owner == mac), key=ipaddress.IPv4Address)
@@ -223,19 +243,26 @@ class Investigator:
                     "manual" if job["manual"] else "auto", self.clock() - job["requested_at"])
 
         def verifies_identity(stage):
-            if not allowed():
-                record(stage, "skipped", "調査中に有効な ARP 対応が失われました")
-                return False
-            try:
-                if verify_owner(self.config, interface, ip, mac):
-                    record(stage, "success", info={"インターフェース": interface})
-                    return True
-                record(stage, "no_response", "対象 IP の MAC アドレスが一致しないか応答がありません")
-            except ScanError as exc:
-                message = str(exc)
-                record(stage, "timeout" if "タイムアウト" in message else "error", message)
-                LOGGER.warning("ARP 照合処理失敗 interface=%s stage=%s reason=%s", interface, stage, message)
-                return False
+            for _ in range(ARP_ATTEMPTS):
+                if not allowed():
+                    record(stage, "skipped", "調査中に有効な ARP 対応が失われました")
+                    return False
+                try:
+                    matched = verify_owner(self.config, interface, ip, mac, timeout=min(ARP_TIMEOUT, remaining(deadline)))
+                except (ScanTimeout, TimeoutError):
+                    record(stage, "timeout", "ARP 照合の応答待ちの上限に達しました")
+                    continue
+                except ScanError as exc:
+                    record(stage, "error", str(exc))
+                    LOGGER.warning("ARP 照合処理失敗 interface=%s stage=%s reason=%s", interface, stage, exc)
+                    return False
+                if matched is not None:
+                    if matched:
+                        record(stage, "success", info={"インターフェース": interface})
+                    else:
+                        record(stage, "invalid", "対象 IP の MAC アドレスが一致しません")
+                    return matched
+                record(stage, "no_response", "ARP 照合に応答がありません")
             return False
 
         if not verifies_identity("arp_before"):
@@ -260,7 +287,7 @@ class Investigator:
         vendor = (lookup(self.config.database, mac) or device["vendor"]) if not locally_administered(mac) else ""
         quality, *_ = combined_information(saved, None, self.store.investigation_data(mac)[1].get(mac, ()), vendor)
         results, failures = [], []
-        end = time.monotonic() + 9
+        end = min(time.monotonic() + PROBE_TIMEOUT, deadline - ARP_ATTEMPTS * ARP_TIMEOUT)
 
         def attempt(stage, operation, timeout=1.5, *, detail="", report=True):
             if not allowed():

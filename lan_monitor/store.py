@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 
+from .config import InvestigationPolicy
 from .products import specific_names
 from .scanner import UNKNOWN
 
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS device_investigations (
     requested_at INTEGER NOT NULL,
     finished_at INTEGER,
     manual INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 0,
     message TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS device_evidence (
@@ -252,7 +254,9 @@ class Store:
                         mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
                         if mode != "wal":
                             raise RuntimeError("SQLite WAL を有効化できません")
-                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + MDNS_SCHEMA + "\nCOMMIT;")
+                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + MDNS_SCHEMA)
+                    if "priority" not in {column["name"] for column in db.execute("PRAGMA table_info(device_investigations)")}:
+                        db.execute("ALTER TABLE device_investigations ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
                 return
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) or attempt == 5:
@@ -323,12 +327,14 @@ class Store:
                 "UPDATE monitor_status SET scan_requested = 1 WHERE id = 1 AND started_at IS NULL AND scan_requested = 0"
             ).rowcount == 1
 
-    def complete_scan(self, observations, now, notify):
+    def complete_scan(self, observations, now, notify, *, interval=300, offline_after=900):
+        minimum_misses = (offline_after + interval - 1) // interval
         with self.connection(write=True) as db:
             status = db.execute("SELECT initialized FROM monitor_status WHERE id = 1").fetchone()
             initial = not status["initialized"]
             devices = {row["mac"]: row for row in db.execute("SELECT * FROM devices")}
             previous_devices = devices.copy()
+            reconnected = set()
             for mac, observation in observations.items():
                 ips = ip_set(observation.ips)
                 old = devices.pop(mac, None)
@@ -343,6 +349,8 @@ class Store:
                     continue
                 if old["ips"] != ips:
                     self._event(db, now, "ip_changed", mac, old_ips=old["ips"], new_ips=ips)
+                if old["misses"] or not old["online"]:
+                    reconnected.add(mac)
                 notify_on_return = old["notify_on_return"]
                 if not old["online"]:
                     self._event(db, now, "online", mac)
@@ -362,8 +370,9 @@ class Store:
                 if not old["online"]:
                     continue
                 misses = old["misses"] + 1
-                db.execute("UPDATE devices SET misses = ?, online = ? WHERE mac = ?", (misses, int(misses < 3), mac))
-                if misses == 3:
+                offline = misses >= minimum_misses and now - old["last_seen"] >= offline_after
+                db.execute("UPDATE devices SET misses = ?, online = ? WHERE mac = ?", (misses, int(not offline), mac))
+                if offline:
                     self._event(db, now, "offline", mac)
             if initial and notify:
                 self._enqueue(db, "initial", now, count=len(observations))
@@ -372,7 +381,7 @@ class Store:
                    started_at = NULL, scan_error = NULL WHERE id = 1""",
                 (now, now),
             )
-            return self._track_mdns_ips(db, observations, previous_devices, now)
+            return (*self._track_mdns_ips(db, observations, previous_devices, now), reconnected)
 
     @staticmethod
     def _track_mdns_ips(db, observations, previous_devices, now):
@@ -501,30 +510,45 @@ class Store:
                         job["outcome"] = job["state"]
             return states, evidence
 
-    def enqueue_investigations(self, macs, now, manual):
+    def enqueue_investigations(self, macs, now, manual, *, priority=(), policy=InvestigationPolicy()):
+        priority = set(priority)
         with self.connection(write=True) as db:
             pending = db.execute(
                 "SELECT COUNT(*) FROM device_investigations WHERE state IN ('queued', 'running')"
             ).fetchone()[0]
+            routine_capacity = 64 - policy.auto_limit
             added = 0
             for mac in dict.fromkeys(macs):
-                if pending + added >= 64 or (not manual and added >= 4):
+                if (manual and pending + added >= routine_capacity) or (not manual and added >= policy.auto_limit):
                     break
+                urgent = mac in priority and not manual
+                capacity = 64 if urgent else routine_capacity
+                if not urgent and pending + added >= capacity:
+                    continue
                 previous = db.execute(
                     "SELECT state, finished_at FROM device_investigations WHERE mac = ?", (mac,)
                 ).fetchone()
-                if previous and (
-                    previous["state"] in {"queued", "running"}
-                    or (previous["finished_at"] is not None and
-                        now - previous["finished_at"] < (60 if manual else 900 if previous["state"] == "failed" else 86400))
-                ):
+                if previous:
+                    if previous["state"] == "queued" and urgent:
+                        db.execute("UPDATE device_investigations SET priority = 1 WHERE mac = ?", (mac,))
+                    if previous["state"] in {"queued", "running"}:
+                        continue
+                    if manual:
+                        wait = 60
+                    elif urgent:
+                        wait = policy.reconnect_cooldown
+                    else:
+                        wait = policy.failure_retry if previous["state"] == "failed" else policy.refresh_interval
+                    if previous["finished_at"] is not None and now - previous["finished_at"] < wait:
+                        continue
+                if pending + added >= capacity:
                     continue
                 added += db.execute(
-                    """INSERT INTO device_investigations (mac, state, requested_at, manual)
-                       SELECT mac, 'queued', ?, ? FROM devices WHERE mac = ? AND online = 1
+                    """INSERT INTO device_investigations (mac, state, requested_at, manual, priority)
+                       SELECT mac, 'queued', ?, ?, ? FROM devices WHERE mac = ? AND online = 1
                        ON CONFLICT(mac) DO UPDATE SET state = 'queued', requested_at = excluded.requested_at,
-                           manual = excluded.manual, message = ''""",
-                    (now, int(manual), mac),
+                           manual = excluded.manual, priority = excluded.priority, message = ''""",
+                    (now, int(manual), int(urgent), mac),
                 ).rowcount
             return added
 
@@ -537,7 +561,7 @@ class Store:
             )
             job = db.execute(
                 """SELECT * FROM device_investigations WHERE state = 'queued'
-                   ORDER BY manual DESC, requested_at, mac LIMIT 1"""
+                   ORDER BY priority DESC, manual DESC, requested_at, mac LIMIT 1"""
             ).fetchone()
             if job:
                 db.execute("UPDATE device_investigations SET state = 'running' WHERE mac = ?", (job["mac"],))

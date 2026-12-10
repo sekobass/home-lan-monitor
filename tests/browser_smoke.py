@@ -51,13 +51,13 @@ database = "monitor.sqlite3"
     store = Store(Config.load(path).database)
     store.initialize()
     now = timestamp()
-    store.begin_monitor(now - 15, True)
-    store.claim_scan(now - 15, 300)
+    store.begin_monitor(now - 907, True)
+    store.claim_scan(now - 907, 300)
     extra = {
         f"02:00:00:00:00:{number:02x}": Observation({f"192.168.3.{number + 30}"}, "Example Devices")
         for number in range(1, TOTAL_DEVICES - 2)
     }
-    store.complete_scan(observed(A, B, C) | extra, now - 15, True)
+    store.complete_scan(observed(A, B, C) | extra, now - 907, True)
     for index, mac in enumerate(extra, start=1):
         store.save_device(mac, f"検証機器 {index:02d}", "", "", "")
         store.approval(mac, True, now - 14)
@@ -160,11 +160,27 @@ def check_page(browser, options, base_url, profile, screenshots, store):
         expect(offline.get_by_text("オフライン", exact=True)).to_be_visible()
         assert offline.evaluate("(row) => getComputedStyle(row).color") == "rgb(86, 97, 116)"
         expect(offline.get_by_role("button", name="詳細調査", exact=True)).to_be_disabled()
+        expect(identified.locator('[data-column="outcome"] .badge')).to_have_attribute(
+            "title", "調査はまだ実行されていません。"
+        )
+        help_panel = page.locator(".investigation-help")
+        help_panel.locator("summary").click()
+        expect(help_panel.get_by_text("製品名称または型式を取得しました。")).to_be_visible()
+        help_panel.locator("summary").click()
         assert identified.locator(".device-controls").evaluate(
             "(element) => element.getBoundingClientRect().right <= innerWidth"
         )
 
         if profile.startswith("PC"):
+            height = identified.evaluate("(row) => row.getBoundingClientRect().height")
+            assert 44 <= height <= 54, f"{profile}: 一覧の行の高さ {height}px"
+            assert identified.locator(".device-actions").evaluate("""(actions) =>
+                new Set([...actions.querySelectorAll("button, a")]
+                    .map((item) => Math.round(item.getBoundingClientRect().top))).size === 1
+            """), f"{profile}: 操作ボタンが複数行"
+            assert offline.locator('[data-column="online"] .badge').evaluate(
+                "(badge) => getComputedStyle(badge).whiteSpace === 'nowrap'"
+            )
             header = page.locator('th[data-column-heading="name"]')
             initial = header.evaluate("(cell) => cell.getBoundingClientRect().width")
             page.get_by_role("button", name="名称の列幅変更").press("ArrowRight")
