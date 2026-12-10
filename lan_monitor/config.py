@@ -34,6 +34,8 @@ class Config:
     enhanced_discovery: bool = True
     offline_after: int = 900
     investigation: InvestigationPolicy = InvestigationPolicy()
+    auxiliary_presence: bool = True
+    auxiliary_tcp_ports: tuple[int, ...] = (4070, 443, 80)
 
     @classmethod
     def load(cls, path):
@@ -51,6 +53,8 @@ class Config:
         mdns_enabled = monitor.get("mdns_enabled", True)
         mdns_timeout = monitor.get("mdns_timeout_seconds", 8)
         enhanced_discovery = monitor.get("enhanced_discovery", True)
+        auxiliary_presence = monitor.get("auxiliary_presence", True)
+        auxiliary_tcp_ports = monitor.get("auxiliary_tcp_ports", [4070, 443, 80])
         port = web.get("port", 8081)
         if (
             not any(network.subnet_of(block) for block in (
@@ -70,6 +74,9 @@ class Config:
             or type(mdns_enabled) is not bool
             or type(mdns_timeout) is not int or not 1 <= mdns_timeout <= 15
             or type(enhanced_discovery) is not bool
+            or type(auxiliary_presence) is not bool
+            or not isinstance(auxiliary_tcp_ports, list) or len(auxiliary_tcp_ports) > 8
+            or any(type(port) is not int or not 1 <= port <= 65535 for port in auxiliary_tcp_ports)
             or type(port) is not int or not 1024 <= port <= 65535
         ):
             raise ValueError("監視ネットワーク、Webアドレス、ポート、または間隔の設定が無効です")
@@ -91,6 +98,7 @@ class Config:
             path.parent / web["auth_file"],
             network, interface, interval, timeout, host, port, mdns_enabled, mdns_timeout, enhanced_discovery,
             offline_after, InvestigationPolicy(**values),
+            auxiliary_presence, tuple(dict.fromkeys(auxiliary_tcp_ports)),
         )
 
 

@@ -94,6 +94,21 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request("/investigations/request", "POST", {"_csrf": token, "mac": B}).status_code, 303)
         self.assertNotIn(B, self.store.investigation_data()[0])
 
+    def test_auxiliary_presence_visible_in_online_filter_edit_and_csv_without_enrichment(self):
+        token = self.login()
+        ip = next(iter(observed(A)[A].ips))
+        self.store.complete_scan(observed(B), timestamp() + 60, False, auxiliary={A: ip})
+        dashboard = self.request("/?online=1").get_data(as_text=True)
+        self.assertIn("補助オンライン", dashboard)
+        self.assertIn("TCP と近隣キャッシュ", dashboard)
+        self.assertIn('data-investigable="0"', dashboard.split(f'data-device-mac="{A}"', maxsplit=1)[1].split(">", 1)[0])
+        edit = self.request(f"/devices/{A}/edit").get_data(as_text=True)
+        self.assertIn("最終検出方法", edit)
+        self.assertIn("TCP と近隣キャッシュ", edit)
+        self.assertIn("補助オンライン", self.request("/devices.csv").data.decode("utf-8-sig"))
+        self.assertEqual(self.request("/investigations/request", "POST", {"_csrf": token, "mac": A}).status_code, 303)
+        self.assertNotIn(A, self.store.investigation_data()[0])
+
     def test_discovery_transports_to_auto_manual_sqlite_dashboard_edit_and_csv(self):
         self.login()
         extra = "00:11:22:33:44:dd"

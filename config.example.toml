@@ -13,6 +13,8 @@ auto_investigation_limit = 4
 investigation_failure_retry_seconds = 300
 investigation_refresh_seconds = 86400
 investigation_reconnect_cooldown_seconds = 60
+auxiliary_presence = true
+auxiliary_tcp_ports = [4070, 443, 80]
 
 [web]
 host = "192.168.3.55"

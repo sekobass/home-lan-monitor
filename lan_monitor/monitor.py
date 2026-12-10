@@ -12,6 +12,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .investigation import Investigator
 from .mdns import DiscoveryError, discover
+from .presence import AuxiliaryPresence
 from .scanner import ScanError, scan
 from .store import Store, timestamp
 
@@ -86,6 +87,7 @@ class Monitor:
         self.sender = sender
         self.clock = clock
         self.store = Store(config.database)
+        self.auxiliary_presence = AuxiliaryPresence(config, self.store) if config.auxiliary_presence else None
         self.mdns_error = None
         self.investigator = None
 
@@ -102,11 +104,13 @@ class Monitor:
                 if self.investigator:
                     self.investigator.publish({}, {}, set())
             else:
+                path = getattr(observations, "probe_path", None)
+                auxiliary = self.auxiliary_presence.confirm(observations, path, self.clock()) if path and self.auxiliary_presence else {}
                 ownership, ignored, new_macs, reconnected = self.store.complete_scan(
                     observations, self.clock(), self.notifications.enabled,
-                    interval=self.config.interval, offline_after=self.config.offline_after,
+                    interval=self.config.interval, offline_after=self.config.offline_after, auxiliary=auxiliary,
                 )
-                LOGGER.info("スキャン完了: %d 台", len(observations))
+                LOGGER.info("スキャン完了: ARP %d 台、補助 %d 台", len(observations), len(auxiliary))
                 if self.config.mdns_enabled:
                     mdns_scan = (observations, ownership, ignored, new_macs | reconnected)
         notice = None

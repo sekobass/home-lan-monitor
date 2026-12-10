@@ -19,6 +19,7 @@
       {{ acquired_field('識別確度', values.confidence) }}
       {{ acquired_field('初回検出日時（JST）', values.first) }}
       {{ acquired_field('最終検出日時（JST）', values.recent) }}
+      {{ acquired_field('最終検出方法', values.detection_method) }}
     </dl>
     {% set edit_details = true %}
     {% include "_device_discovery.html" %}

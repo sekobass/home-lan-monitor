@@ -68,8 +68,7 @@ database = "monitor.sqlite3"
     for delta in (11, 9, 7):
         store.complete_scan(extra | {
             A: Observation({"192.168.3.10", "192.168.3.11"}, "Example Devices"),
-            B: observed(B)[B],
-        }, now - delta, True)
+        }, now - delta, True, auxiliary={B: next(iter(observed(B)[B].ips))})
     store.save_mdns_profiles({
         A: Profile(
             {"192.168.3.10": ("ipad.local",)}, ("ipad.local",), ("_companion-link._tcp",),
@@ -102,7 +101,7 @@ def check_edit_information(page, profile):
         "grid => getComputedStyle(grid).gridTemplateColumns.split(' ').length"
     ) == (1 if profile.startswith("phone") else 2)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-    expect(edit_grid.locator("dt")).to_have_count(12)
+    expect(edit_grid.locator("dt")).to_have_count(13)
     expect(edit_grid.get_by_text("Apple", exact=True)).to_be_visible()
     expect(edit_grid.get_by_text(REPORTED_NAME, exact=True)).to_be_visible()
     details = page.locator(".device-edit-panel details")
@@ -154,10 +153,13 @@ def check_page(browser, options, base_url, profile, screenshots, store):
         assert page.locator(".device-list").evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
         expect(page.locator(".device-details:visible")).to_have_count(0)
         identified = page.locator(f'[data-device-mac="{A}"]')
+        auxiliary = page.locator(f'[data-device-mac="{B}"]')
         offline = page.locator(f'[data-device-mac="{C}"]')
         first_details = page.locator(f'[id="device-details-{A}"]')
         expect(identified.get_by_role("heading", name="iPad（スマートフォン）")).to_be_visible()
         expect(offline.get_by_text("オフライン", exact=True)).to_be_visible()
+        expect(auxiliary.get_by_text("補助オンライン", exact=True)).to_be_visible()
+        expect(auxiliary.get_by_role("button", name="詳細調査", exact=True)).to_be_disabled()
         assert offline.evaluate("(row) => getComputedStyle(row).color") == "rgb(86, 97, 116)"
         expect(offline.get_by_role("button", name="詳細調査", exact=True)).to_be_disabled()
         expect(identified.locator('[data-column="outcome"] .badge')).to_have_attribute(

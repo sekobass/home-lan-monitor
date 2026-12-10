@@ -42,6 +42,14 @@ class Observation:
     probe_path: tuple[str, str] | None = field(default=None, compare=False)
 
 
+class ScanResult(dict):
+    """ARP observations with the selected link, even when no peer replied."""
+
+    def __init__(self, observations, probe_path):
+        super().__init__(observations)
+        self.probe_path = probe_path
+
+
 def parse_scan(output, network):
     observations = {}
     expected_count = None
@@ -153,7 +161,7 @@ def scan(config):
             observation.interfaces.setdefault(ip, set()).add(local_interface)
     for mac, observation in observations.items():
         observation.vendor = UNKNOWN if locally_administered(mac) else lookup(config.database, mac) or observation.vendor
-    return observations
+    return ScanResult(observations, (name, source_ip))
 
 
 def verify_owner(config, interface, ip, mac, *, timeout=5):

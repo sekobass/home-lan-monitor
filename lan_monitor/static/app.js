@@ -181,7 +181,7 @@ function configureDashboard(table, refresh) {
       button.disabled = !selected.some((row) => {
         if (button.value === "approve") return row.dataset.approved === "0";
         if (button.value === "revoke") return row.dataset.approved === "1";
-        return row.dataset.online === "1";
+        return row.dataset.investigable === "1";
       });
     }
   }

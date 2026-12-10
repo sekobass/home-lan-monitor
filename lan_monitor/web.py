@@ -21,7 +21,7 @@ from .investigation import PROTOCOL_LABELS, PROTOCOL_STATES, SOURCE_LABELS, STAT
 from .lan_probe import PORT_LABELS
 from .oui import locally_administered, lookup
 from .scanner import UNKNOWN
-from .store import CONFIDENCE_RANK, EVENT_LABELS, Store, timestamp
+from .store import CONFIDENCE_RANK, DETECTED_AUXILIARY, EVENT_LABELS, Store, timestamp
 
 JAPAN = ZoneInfo("Asia/Tokyo")
 EDIT_FIELDS = {"name": 100, "location": 100, "purpose": 100, "notes": 1000}
@@ -68,6 +68,7 @@ def device_values(row, profile, reported):
     auto_name = profile.get("name") or UNKNOWN
     model = profile.get("model") or UNKNOWN
     maker = profile.get("maker")
+    auxiliary = row["last_seen_method"] == DETECTED_AUXILIARY
     if model != UNKNOWN:
         if auto_name == UNKNOWN:
             auto_name = model
@@ -75,7 +76,8 @@ def device_values(row, profile, reported):
             auto_name = f"BUFFALO {model}"
     return {
         "approval": "承認済み" if row["approved"] else "未確認",
-        "online": "オンライン" if row["online"] else "オフライン",
+        "online": ("補助オンライン" if auxiliary else "オンライン") if row["online"] else "オフライン",
+        "detection_method": "TCP と近隣キャッシュ" if auxiliary else "ARP",
         "name": visible_name(row["name"], auto_name) or "名称未設定",
         "auto_name": auto_name,
         "ip": (display_ips(row["ips"]) if row["ips"] else "") or UNKNOWN,

@@ -162,7 +162,8 @@
         {% set investigation = investigations.get(row.mac) %}
         {% set detail = details[row.mac] %}
         {% set outcome = investigation.outcome if investigation else 'uninvestigated' %}
-        <tr role="row" class="device{% if not row.approved %} unapproved{% endif %}{% if not row.online %} offline{% endif %}" data-device-mac="{{ row.mac }}" data-approved="{{ row.approved }}" data-online="{{ row.online }}">
+        {% set investigable = row.online and row.last_seen_method == 'arp' %}
+        <tr role="row" class="device{% if not row.approved %} unapproved{% endif %}{% if not row.online %} offline{% endif %}" data-device-mac="{{ row.mac }}" data-approved="{{ row.approved }}" data-investigable="{{ 1 if investigable else 0 }}">
           <td role="cell" class="device-controls">
             <div class="actions device-actions">
               <button type="button" class="button accordion-toggle" aria-expanded="false" aria-controls="device-details-{{ row.mac }}" aria-label="{{ values.name }}の詳細を展開" data-name="{{ values.name }}"><span aria-hidden="true">▸</span></button>
@@ -176,7 +177,7 @@
               <form method="post" action="{{ url_for('request_investigation', **filters) }}">
                 <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
                 <input type="hidden" name="mac" value="{{ row.mac }}">
-                <button class="button" type="submit"{% if not row.online or outcome in ['queued', 'running'] %} disabled{% endif %}>詳細調査</button>
+                <button class="button" type="submit"{% if not investigable or outcome in ['queued', 'running'] %} disabled{% endif %}{% if row.online and not investigable %} title="詳細調査には ARP での検出が必要です"{% endif %}>詳細調査</button>
               </form>
               {% endif %}
             </div>
@@ -184,7 +185,7 @@
           {% for key, label in columns[1:] %}
           <td role="cell" data-column="{{ key }}" data-label="{{ label }}"{% if key == 'name' %} title="{{ values.name }}"{% endif %}>
             {% if key == 'approval' %}<span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ values[key] }}</span>
-            {% elif key == 'online' %}<span class="badge {{ 'good' if row.online else 'neutral' }}">{{ values[key] }}</span>
+            {% elif key == 'online' %}<span class="badge {{ 'good' if row.online else 'neutral' }}" title="{{ values.recent }} JST · {{ values.detection_method }}">{{ values[key] }}</span>
             {% elif key == 'outcome' %}<span class="badge {{ 'good' if outcome == 'identified' else 'warn' if outcome in ['partial', 'error'] else 'neutral' }}" title="{{ investigation_help[outcome] }}">{{ investigation_labels[outcome] }}</span>
             {% elif key == 'name' %}<h3>{{ values.name }}</h3>
             {% else %}<span class="device-value{% if key == 'ip' %} mono{% endif %}" title="{{ values[key] }}">{{ values[key] }}</span>
@@ -207,6 +208,7 @@
               {{ acquired_field('用途', values.purpose) }}
               {{ acquired_field('初回検出日時（JST）', values.first) }}
               {{ acquired_field('最終検出日時（JST）', values.recent) }}
+              {{ acquired_field('最終検出方法', values.detection_method) }}
               {{ acquired_field('備考', values.notes) }}
             </dl>
             {% set show_mdns_fields = true %}

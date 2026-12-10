@@ -13,6 +13,9 @@ from .config import InvestigationPolicy
 from .products import specific_names
 from .scanner import UNKNOWN
 
+DETECTED_ARP = "arp"
+DETECTED_AUXILIARY = "tcp_neigh"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
     mac TEXT PRIMARY KEY,
@@ -20,6 +23,7 @@ CREATE TABLE IF NOT EXISTS devices (
     vendor TEXT NOT NULL,
     first_seen INTEGER NOT NULL,
     last_seen INTEGER NOT NULL,
+    last_seen_method TEXT NOT NULL DEFAULT 'arp',
     online INTEGER NOT NULL DEFAULT 1,
     misses INTEGER NOT NULL DEFAULT 0,
     approved INTEGER NOT NULL DEFAULT 0,
@@ -257,6 +261,8 @@ class Store:
                     db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + MDNS_SCHEMA)
                     if "priority" not in {column["name"] for column in db.execute("PRAGMA table_info(device_investigations)")}:
                         db.execute("ALTER TABLE device_investigations ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+                    if "last_seen_method" not in {column["name"] for column in db.execute("PRAGMA table_info(devices)")}:
+                        db.execute("ALTER TABLE devices ADD COLUMN last_seen_method TEXT NOT NULL DEFAULT 'arp'")
                 return
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) or attempt == 5:
@@ -327,7 +333,7 @@ class Store:
                 "UPDATE monitor_status SET scan_requested = 1 WHERE id = 1 AND started_at IS NULL AND scan_requested = 0"
             ).rowcount == 1
 
-    def complete_scan(self, observations, now, notify, *, interval=300, offline_after=900):
+    def complete_scan(self, observations, now, notify, *, interval=300, offline_after=900, auxiliary=None):
         minimum_misses = (offline_after + interval - 1) // interval
         with self.connection(write=True) as db:
             status = db.execute("SELECT initialized FROM monitor_status WHERE id = 1").fetchone()
@@ -349,23 +355,31 @@ class Store:
                     continue
                 if old["ips"] != ips:
                     self._event(db, now, "ip_changed", mac, old_ips=old["ips"], new_ips=ips)
-                if old["misses"] or not old["online"]:
+                if old["misses"] or not old["online"] or old["last_seen_method"] == DETECTED_AUXILIARY:
                     reconnected.add(mac)
-                notify_on_return = old["notify_on_return"]
-                if not old["online"]:
-                    self._event(db, now, "online", mac)
-                    if notify_on_return and not old["approved"]:
-                        if notify:
-                            self._enqueue(db, "return", now, mac)
-                        notify_on_return = 0
+                notify_on_return = self._record_return(db, old, now, notify)
                 # Existing installations have one stored MAC maker field and
                 # do not mark whether an operator edited it. Preserve its value.
                 vendor = old["vendor"] if old["vendor"] not in {"", UNKNOWN} else observation.vendor
                 db.execute(
-                    """UPDATE devices SET ips = ?, vendor = ?, last_seen = ?, online = 1,
+                    """UPDATE devices SET ips = ?, vendor = ?, last_seen = ?, last_seen_method = ?, online = 1,
                        misses = 0, notify_on_return = ? WHERE mac = ?""",
-                    (ips, vendor, now, notify_on_return, mac),
+                    (ips, vendor, now, DETECTED_ARP, notify_on_return, mac),
                 )
+            if auxiliary:
+                arp_ips = {ip for observation in observations.values() for ip in observation.ips}
+                verified_owners = self._presence_owners(db, now)
+                for mac, ip in auxiliary.items():
+                    old = devices.get(mac)
+                    if not old or ip in arp_ips or verified_owners.get(ip) != mac:
+                        continue
+                    devices.pop(mac)
+                    notify_on_return = self._record_return(db, old, now, notify, "補助検出（TCP と近隣キャッシュ）")
+                    db.execute(
+                        """UPDATE devices SET last_seen = ?, last_seen_method = ?, online = 1,
+                           misses = 0, notify_on_return = ? WHERE mac = ?""",
+                        (now, DETECTED_AUXILIARY, notify_on_return, mac),
+                    )
             for mac, old in devices.items():
                 if not old["online"]:
                     continue
@@ -382,6 +396,48 @@ class Store:
                 (now, now),
             )
             return (*self._track_mdns_ips(db, observations, previous_devices, now), reconnected)
+
+    def _record_return(self, db, device, now, notify, detail=""):
+        flag = device["notify_on_return"]
+        if not device["online"]:
+            self._event(db, now, "online", device["mac"], detail)
+            if flag and not device["approved"]:
+                if notify:
+                    self._enqueue(db, "return", now, device["mac"])
+                return 0
+        return flag
+
+    def presence_owners(self, now):
+        with self.connection() as db:
+            return self._presence_owners(db, now)
+
+    @staticmethod
+    def _presence_owners(db, now):
+        return {row["ip"]: row["mac"] for row in db.execute(
+            """SELECT o.ip, o.mac FROM mdns_ipv4_owners AS o JOIN devices AS d ON o.mac = d.mac
+               WHERE o.blocked_until <= ? AND EXISTS (SELECT 1 FROM json_each(d.ips) WHERE value = o.ip)
+               UNION ALL
+               SELECT a.value, MIN(d.mac) FROM devices AS d JOIN json_each(d.ips) AS a
+               WHERE NOT EXISTS (SELECT 1 FROM mdns_ipv4_owners AS o WHERE o.ip = a.value)
+               GROUP BY a.value HAVING COUNT(*) = 1""", (now,)
+        )}
+
+    def known_tcp_ports(self, mac):
+        with self.connection() as db:
+            rows = db.execute(
+                """SELECT data FROM device_evidence WHERE mac = ? AND source IN ('tcp', 'spotify', 'upnp', 'http')
+                   ORDER BY observed_at DESC, source""", (mac,),
+            )
+            ports = []
+            for row in rows:
+                data = json.loads(row["data"])
+                ports.append(data["port"])
+                if data["source"] == "tcp":
+                    for label in data["details"].get("TCP 接続を確認", "").split("、"):
+                        port, _, protocol = label.partition("/")
+                        if protocol == "TCP" and port.isascii() and port.isdecimal() and len(port) <= 5:
+                            ports.append(int(port))
+            return ports
 
     @staticmethod
     def _track_mdns_ips(db, observations, previous_devices, now):
@@ -545,7 +601,7 @@ class Store:
                     continue
                 added += db.execute(
                     """INSERT INTO device_investigations (mac, state, requested_at, manual, priority)
-                       SELECT mac, 'queued', ?, ?, ? FROM devices WHERE mac = ? AND online = 1
+                       SELECT mac, 'queued', ?, ?, ? FROM devices WHERE mac = ? AND online = 1 AND last_seen_method = 'arp'
                        ON CONFLICT(mac) DO UPDATE SET state = 'queued', requested_at = excluded.requested_at,
                            manual = excluded.manual, priority = excluded.priority, message = ''""",
                     (now, int(manual), int(urgent), mac),
@@ -589,6 +645,7 @@ class Store:
                JOIN monitor_status AS s ON s.id = 1
                WHERE j.mac = ? AND j.requested_at = ? AND j.state = 'running'
                  AND o.ip = ? AND o.blocked_until <= ? AND d.online = 1
+                 AND d.last_seen_method = 'arp'
                  AND s.scan_error IS NULL AND d.last_seen = s.last_scan
                  AND EXISTS (SELECT 1 FROM json_each(d.ips) WHERE value = o.ip)""",
             (job["mac"], job["requested_at"], ip, now),

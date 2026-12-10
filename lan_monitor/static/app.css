@@ -185,7 +185,7 @@ textarea { resize: vertical; }
 }
 .device-col-actions { width: 258px; }
 .device-col-approval { width: 90px; }
-.device-col-online { width: 104px; }
+.device-col-online { width: 124px; }
 .device-col-outcome { width: 104px; }
 .device-table th, .device-table td {
   padding: .55rem .6rem;
