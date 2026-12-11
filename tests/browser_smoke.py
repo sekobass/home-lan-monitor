@@ -244,6 +244,22 @@ def check_page(browser, options, base_url, profile, screenshots, store):
         expect(offline.get_by_text("未確認", exact=True)).to_be_visible()
         assert dialogs == ["2 台を一括承認しますか？", "2 台を一括承認しますか？", "2 台の承認を一括解除しますか？"]
 
+        # Deletion confirmation is non-destructive until the second POST.
+        # The shared fixture is preserved for the remaining screen sizes.
+        offline.locator(".accordion-toggle").click()
+        page.locator(f'[id="device-details-{C}"]').get_by_role("button", name="この機器を削除").click()
+        expect(page.get_by_role("heading", name="機器削除の確認")).to_be_visible()
+        expect(page.get_by_role("button", name="1 台を削除する")).to_be_visible()
+        assert page.evaluate(no_overflow)
+        page.get_by_role("link", name="キャンセル").click()
+        expect(offline).to_be_visible()
+        offline.get_by_role("checkbox").check()
+        expect(page.get_by_role("button", name="一括削除")).to_be_enabled()
+        page.get_by_role("button", name="一括削除").click()
+        expect(page.get_by_role("heading", name="機器削除の確認")).to_be_visible()
+        page.get_by_role("link", name="キャンセル").click()
+        assert store.device(C) is not None
+
         offline.get_by_role("link", name="編集").click()
         expect(page.get_by_text("最終検出IPアドレス", exact=True)).to_be_visible()
         page.get_by_role("link", name="キャンセル").click()

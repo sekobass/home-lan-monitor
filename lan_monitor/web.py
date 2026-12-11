@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from flask import (
     Flask, Response, abort, flash, redirect, render_template, request, session, url_for,
 )
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
@@ -205,7 +206,7 @@ def create_app(config, auth=None):
 
     @app.before_request
     def validate_request():
-        if request.endpoint in {"bulk_approval", "request_investigation"}:
+        if request.endpoint in {"bulk_approval", "request_investigation", "delete_devices"}:
             request.max_content_length = 262144
         try:
             client = ipaddress.IPv4Address(request.remote_addr or "")
@@ -413,6 +414,46 @@ def create_app(config, auth=None):
         verb = "承認" if action == "approve" else "承認解除"
         flash(f"選択した {found} 台のうち {changed} 台を{verb}しました。", "success" if changed else "info")
         return redirect(dashboard_return_url("devices"), code=303)
+
+    @app.post("/devices/delete")
+    def delete_devices():
+        # The signed preview binds the exact device generation and last
+        # observation to this authenticated session, not just the MAC.
+        signer = URLSafeTimedSerializer(app.secret_key, salt="device-deletion-v1")
+        confirmation = request.form.get("confirmation")
+        if confirmation is not None:
+            try:
+                payload = signer.loads(confirmation, max_age=300)
+            except BadSignature:
+                flash("削除確認の有効期限が切れたか、内容が無効です。選択し直してください。", "error")
+                return redirect(dashboard_return_url("devices"), code=303)
+            if payload["csrf"] != session["_csrf"]:
+                abort(400)
+            deleted, skipped, busy = store.delete_devices(payload["devices"], timestamp())
+            if busy:
+                flash("スキャン中のため削除しませんでした。完了後に選択し直してください。", "info")
+            else:
+                flash(f"{deleted} 台を削除しました。対象外・状態変更等により {skipped} 台を除外しました。",
+                      "success" if deleted else "info")
+            return redirect(dashboard_return_url("devices"), code=303)
+
+        macs = set(request.form.getlist("mac"))
+        if not macs or len(macs) > 200:
+            flash("削除対象を1〜200台選択してください。", "info")
+            return redirect(dashboard_return_url("devices"), code=303)
+        _, rows = store.dashboard()
+        selected = [row for row in rows if row["mac"] in macs and not row["online"] and not row["approved"]]
+        if not selected:
+            flash("削除できる機器がありません。未承認かつオフラインの機器のみ削除できます。", "info")
+            return redirect(dashboard_return_url("devices"), code=303)
+        combined, labels, _ = discovery_views(selected, store.mdns_profiles(), store.reported_names(),
+                                              store.investigation_data()[1])
+        values = [device_values(row, combined[row["mac"]], labels.get(row["mac"])) for row in selected]
+        signed = signer.dumps({"csrf": session["_csrf"],
+                               "devices": [(row["mac"], row["first_seen"], row["last_seen"]) for row in selected]})
+        return render_template("delete_devices.html", devices=values, confirmation=signed,
+                               skipped=len(macs) - len(selected), filters=device_filters(request.args),
+                               back_url=dashboard_return_url("devices"))
 
     @app.post("/devices/<mac>/<action>")
     def change_approval(mac, action):

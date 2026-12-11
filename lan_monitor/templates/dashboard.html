@@ -109,6 +109,7 @@
     <div class="actions">
       <button type="button" class="button" data-select="all">表示中を全選択</button>
       <button type="button" class="button" data-select="unapproved">未確認機器を選択</button>
+      <button type="button" class="button" data-select="unknown-offline">未確認・メーカー不明・オフラインを選択</button>
       <button type="button" class="button" data-select="none">選択解除</button>
       <strong data-selection-count aria-live="polite">0 台選択</strong>
     </div>
@@ -116,6 +117,7 @@
       <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
       <button type="submit" name="action" value="approve" class="button primary" data-bulk-action disabled>一括承認</button>
       <button type="submit" name="action" value="revoke" class="button danger" data-bulk-action disabled>一括承認解除</button>
+      <button type="submit" name="delete_preview" value="delete" formaction="{{ url_for('delete_devices', **filters) }}" class="button danger" data-bulk-action disabled>一括削除</button>
       {% if enhanced_discovery %}
       <button type="submit" name="scope" value="selected" formaction="{{ url_for('request_investigation', **filters) }}" class="button" data-bulk-action disabled>選択した機器を調査</button>
       <button type="submit" name="scope" value="unapproved" formaction="{{ url_for('request_investigation', **filters) }}" class="button">未確認機器を調査</button>
@@ -163,7 +165,7 @@
         {% set detail = details[row.mac] %}
         {% set outcome = investigation.outcome if investigation else 'uninvestigated' %}
         {% set investigable = row.online and row.last_seen_method == 'arp' %}
-        <tr role="row" class="device{% if not row.approved %} unapproved{% endif %}{% if not row.online %} offline{% endif %}" data-device-mac="{{ row.mac }}" data-approved="{{ row.approved }}" data-investigable="{{ 1 if investigable else 0 }}">
+        <tr role="row" class="device{% if not row.approved %} unapproved{% endif %}{% if not row.online %} offline{% endif %}" data-device-mac="{{ row.mac }}" data-approved="{{ row.approved }}" data-investigable="{{ 1 if investigable else 0 }}" data-deletable="{{ 1 if not row.online and not row.approved else 0 }}" data-delete-unknown="{{ 1 if not row.online and not row.approved and values.maker == '不明' else 0 }}">
           <td role="cell" class="device-controls">
             <div class="actions device-actions">
               <button type="button" class="button accordion-toggle" aria-expanded="false" aria-controls="device-details-{{ row.mac }}" aria-label="{{ values.name }}の詳細を展開" data-name="{{ values.name }}"><span aria-hidden="true">▸</span></button>
@@ -211,6 +213,14 @@
               {{ acquired_field('最終検出方法', values.detection_method) }}
               {{ acquired_field('備考', values.notes) }}
             </dl>
+            {% if not row.online and not row.approved %}
+            <form method="post" action="{{ url_for('delete_devices', **filters) }}" class="actions">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <input type="hidden" name="mac" value="{{ row.mac }}">
+              <button type="submit" class="button danger">この機器を削除</button>
+              <span class="muted">未承認・オフラインのみ削除可能</span>
+            </form>
+            {% endif %}
             {% set show_mdns_fields = true %}
             {% include "_device_discovery.html" %}
             {% set investigation_title = 'investigation-' ~ row.mac %}
