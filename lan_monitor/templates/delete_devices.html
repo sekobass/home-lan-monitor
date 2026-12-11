@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}機器削除の確認 | 自宅LAN監視{% endblock %}
+{% block content %}
+<section class="panel form-panel device-edit-panel">
+  <h1>機器削除の確認</h1>
+  <p><strong>{{ devices|length }} 台</strong>の登録情報を削除します。接続を切断する操作ではありません。</p>
+  {% if skipped %}<p>対象外の {{ skipped }} 台は削除しません。</p>{% endif %}
+  <p>検出履歴・詳細調査結果・通知キューも削除されます。操作は取り消せません。事前にDBのバックアップを推奨します。</p>
+  <p>削除した機器が再検出された場合は新規機器として登録されます。確認後に接続・承認状態が変化した機器は除外されます。</p>
+  <div class="event-list">
+    {% for device in devices %}
+    <article class="event">
+      <div><strong>{{ device.name }}</strong><div>{{ device.maker }}</div></div>
+      <div class="mono">{{ device.mac }}<div>{{ device.ip }}</div></div>
+      <div>最終検出 {{ device.recent }} JST</div>
+    </article>
+    {% endfor %}
+  </div>
+  <form method="post" action="{{ url_for('delete_devices', **filters) }}" class="actions">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="confirmation" value="{{ confirmation }}">
+    <button class="button danger" type="submit">{{ devices|length }} 台を削除する</button>
+    <a class="button" href="{{ back_url }}">キャンセル</a>
+  </form>
+</section>
+{% endblock %}
