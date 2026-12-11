@@ -143,6 +143,7 @@ EVENT_LABELS = {
     "offline": "オフラインへの変更",
     "approve": "承認",
     "revoke": "承認解除",
+    "delete": "機器削除",
     "notification_sent": "通知送信成功",
     "notification_failed": "通知送信失敗",
     "scan_error": "スキャンエラー",
@@ -483,6 +484,9 @@ class Store:
     def save_mdns_profiles(self, profiles, now):
         with self.connection(write=True) as db:
             for mac, profile in profiles.items():
+                # A device may have been removed since discovery started.
+                if db.execute("SELECT 1 FROM devices WHERE mac = ?", (mac,)).fetchone() is None:
+                    continue
                 prior = db.execute("SELECT data, observed_at FROM mdns_profiles WHERE mac = ?", (mac,)).fetchone()
                 merged = merge_mdns_profile(profile, now, prior)
                 db.execute(
@@ -746,6 +750,39 @@ class Store:
                 changed += 1
         return found, changed
 
+    def delete_devices(self, expected, now):
+        """Delete only still-offline, unapproved records from a reviewed snapshot.
+
+        expected is a sequence of (mac, first_seen, last_seen) tuples.
+        Returns (deleted, skipped, scan_busy). All writes share one transaction.
+        """
+        deleted = skipped = 0
+        with self.connection(write=True) as db:
+            if db.execute("SELECT started_at FROM monitor_status WHERE id = 1").fetchone()[0] is not None:
+                return 0, len(expected), True
+            for mac, first_seen, last_seen in dict.fromkeys(tuple(item) for item in expected):
+                row = db.execute("SELECT * FROM devices WHERE mac = ?", (mac,)).fetchone()
+                if (row is None or row["online"] or row["approved"]
+                        or row["first_seen"] != first_seen or row["last_seen"] != last_seen):
+                    skipped += 1
+                    continue
+                # Keep address-reuse quarantine, not a foreign key to the deleted
+                # device. Existing hostname exclusions still prevent stale mDNS
+                # advertisements from identifying a different IP owner.
+                db.execute(
+                    """UPDATE mdns_ipv4_owners SET mac = NULL,
+                       blocked_until = MAX(blocked_until, ?) WHERE mac = ?""",
+                    (now + MDNS_REASSIGN_DELAY, mac),
+                )
+                for table in ("investigation_results", "device_investigations", "device_evidence",
+                              "device_reported_names", "mdns_profiles", "notifications", "events"):
+                    db.execute(f"DELETE FROM {table} WHERE mac = ?", (mac,))
+                db.execute("DELETE FROM devices WHERE mac = ?", (mac,))
+                # The audit record intentionally has no FK to the removed row.
+                self._event(db, now, "delete", detail=f"削除したMAC: {mac}")
+                deleted += 1
+        return deleted, skipped, False
+
     def events(self, kind="", limit=None, before=None):
         with self.connection() as db:
             return db.execute(
@@ -779,6 +816,11 @@ class Store:
     def finish_notification(self, notice, now, error=None, retry_after=0):
         attempts = notice["attempts"] + 1
         with self.connection(write=True) as db:
+            # A deletion can race an in-flight notification. Do not attach
+            # its result to a deleted device or a reused notification ID.
+            current = db.execute("SELECT * FROM notifications WHERE id = ?", (notice["id"],)).fetchone()
+            if current is None or dict(current) != dict(notice):
+                return
             label = NOTICE_LABELS[notice["kind"]]
             if error:
                 delay = max(min(3600, 30 * 2 ** min(attempts - 1, 7)), retry_after)
