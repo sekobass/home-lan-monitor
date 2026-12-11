@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from lan_monitor.config import Config, NotificationConfig
+from lan_monitor.config import Config, InvestigationPolicy, NotificationConfig
 from lan_monitor.mdns import BROWSE, RESOLVE, DiscoveryError, _command, discover, parse_browse
 from lan_monitor.monitor import Monitor
 from lan_monitor.scanner import UNKNOWN, Observation
@@ -134,9 +134,9 @@ class MdnsPersistenceTests(unittest.TestCase):
         self.store = Store(self.cfg.database)
 
     def collect(self, devices, lines, now=1000):
-        candidates = self.store.complete_scan(devices, now, True)
+        owners, ignored, new_macs, _ = self.store.complete_scan(devices, now, True)
         with patch("lan_monitor.mdns._command", side_effect=[lines, ""]):
-            result = discover(self.cfg, devices, *candidates, now)
+            result = discover(self.cfg, devices, owners, ignored, new_macs, now)
         if result:
             self.store.save_mdns_profiles(result, now)
         return result
@@ -218,7 +218,27 @@ class MdnsPersistenceTests(unittest.TestCase):
         text = (Path(__file__).resolve().parents[1] / "config.example.toml").read_text()
         cfg.write_text(text.replace("mdns_enabled = true\nmdns_timeout_seconds = 8\n", ""))
         loaded = Config.load(cfg)
-        self.assertEqual((loaded.interval, loaded.port, loaded.mdns_enabled, loaded.mdns_timeout), (300, 8081, True, 8))
+        self.assertEqual((loaded.interval, loaded.port, loaded.mdns_enabled, loaded.mdns_timeout), (60, 8081, True, 8))
         with patch("lan_monitor.mdns._command") as command:
             self.assertEqual(discover(replace(loaded, mdns_enabled=False), {A: observation()}, {IP: A}, {}, set(), 1000), {})
         command.assert_not_called()
+
+    def test_monitor_timing_defaults_and_overrides(self):
+        cfg = self.cfg.database.parent / "config.toml"
+        fields = (("interval_seconds", 120), ("offline_after_seconds", 480), ("auto_investigation_limit", 2),
+                  ("investigation_failure_retry_seconds", 200), ("investigation_refresh_seconds", 7200),
+                  ("investigation_reconnect_cooldown_seconds", 50))
+        sample = (Path(__file__).resolve().parents[1] / "config.example.toml").read_text()
+        keys = {key for key, _ in fields}
+        legacy = "\n".join(line for line in sample.splitlines() if line.partition(" = ")[0] not in keys)
+        cfg.write_text(legacy)
+        loaded = Config.load(cfg)
+        self.assertEqual((loaded.interval, loaded.offline_after, loaded.investigation), (60, 900, InvestigationPolicy()))
+        overrides = "\n".join(f"{key} = {value}" for key, value in fields)
+        cfg.write_text(legacy.replace("[monitor]", "[monitor]\n" + overrides))
+        loaded = Config.load(cfg)
+        self.assertEqual((loaded.interval, loaded.offline_after, loaded.investigation),
+                         (120, 480, InvestigationPolicy(2, 200, 7200, 50)))
+        cfg.write_text(legacy.replace("[monitor]", "[monitor]\nauto_investigation_limit = true"))
+        with self.assertRaisesRegex(ValueError, "auto_investigation_limit"):
+            Config.load(cfg)

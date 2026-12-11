@@ -2,20 +2,27 @@
 
 import ipaddress
 import json
+import logging
 import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import INTERFACE
+from .oui import locally_administered, lookup
 
 UNKNOWN = "不明"
+LOGGER = logging.getLogger(__name__)
 FOOTER = re.compile(r"Ending arp-scan\b.*\b(\d+) responded\s*$")
 PACKET_STATS = re.compile(r"\d+ packets received by filter, (\d+) packets dropped by kernel")
 
 
 class ScanError(Exception):
     """An incomplete scan cannot be used to infer device absence."""
+
+
+class ScanTimeout(ScanError):
+    """A scan process exceeded its deadline."""
 
 
 def normalize_mac(value):
@@ -32,6 +39,15 @@ class Observation:
     ips: set[str] = field(default_factory=set)
     vendor: str = UNKNOWN
     interfaces: dict[str, set[str]] = field(default_factory=dict)
+    probe_path: tuple[str, str] | None = field(default=None, compare=False)
+
+
+class ScanResult(dict):
+    """ARP observations with the selected link, even when no peer replied."""
+
+    def __init__(self, observations, probe_path):
+        super().__init__(observations)
+        self.probe_path = probe_path
 
 
 def parse_scan(output, network):
@@ -80,10 +96,12 @@ def _run(args, timeout, label, allow_vendor_warnings=False):
             encoding="utf-8", errors="replace", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
         )
     except subprocess.TimeoutExpired:
-        raise ScanError(f"{label} がタイムアウトしました") from None
+        raise ScanTimeout(f"{label} がタイムアウトしました") from None
     except OSError:
         raise ScanError(f"{label} を実行できません") from None
     if result.returncode:
+        if re.search(r"operation not permitted|permission denied|CAP_NET_RAW", result.stderr, re.I):
+            raise ScanError(f"{label} の実行権限がありません（CAP_NET_RAW と systemd の設定を確認）")
         raise ScanError(f"{label} が異常終了しました（終了コード {result.returncode}）")
     for line in result.stderr.splitlines():
         if not line.strip():
@@ -118,7 +136,9 @@ def scan(config):
     if not eligible:
         raise ScanError("監視ネットワークに接続したインターフェースがありません")
     # Keep automatic selection stable and prefer the interface with the dashboard IP.
-    name, _, _ = min(eligible, key=lambda entry: (str(config.host) not in entry[2], entry[0]))
+    name, _, source_ips = min(eligible, key=lambda entry: (str(config.host) not in entry[2], entry[0]))
+    LOGGER.info("ARP 監視インターフェース=%s 設定=%s", name, "固定" if config.interface else "自動選択")
+    source_ip = str(config.host) if str(config.host) in source_ips else min(source_ips, key=ipaddress.IPv4Address)
     command = ["/usr/sbin/arp-scan", "--interface", name]
     for option, paths in (
         ("--ouifile", ("/usr/share/arp-scan/ieee-oui.txt",)),
@@ -132,9 +152,24 @@ def scan(config):
     observations = parse_scan(output, config.network)
     for observation in observations.values():
         observation.interfaces.update({ip: {name} for ip in observation.ips})
+        observation.probe_path = (name, source_ip)
     for local_interface, local_mac, local_ips in candidates:
         observation = observations.setdefault(local_mac, Observation())
         observation.ips.update(local_ips)
+        observation.probe_path = None
         for ip in local_ips:
             observation.interfaces.setdefault(ip, set()).add(local_interface)
-    return observations
+    for mac, observation in observations.items():
+        observation.vendor = UNKNOWN if locally_administered(mac) else lookup(config.database, mac) or observation.vendor
+    return ScanResult(observations, (name, source_ip))
+
+
+def verify_owner(config, interface, ip, mac, *, timeout=5):
+    """Return True for a match, False for a different owner, or None for no reply."""
+    output = _run(["/usr/sbin/arp-scan", "--interface", interface, "--retry=2", "--timeout=300", ip],
+                  timeout, "詳細調査の ARP 確認", allow_vendor_warnings=True)
+    observed = parse_scan(output, config.network)
+    matched = set(observed) == {mac} and observed[mac].ips == {ip}
+    if not matched:
+        LOGGER.info("詳細調査の ARP 照合 interface=%s 結果=%s", interface, "応答なし" if not observed else "MAC不一致")
+    return matched if observed else None

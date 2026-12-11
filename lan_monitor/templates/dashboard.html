@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_device_fields.html" import acquired_field %}
 {% block title %}ダッシュボード | 自宅LAN監視{% endblock %}
 {% block content %}
 <div class="page-heading">
@@ -51,7 +52,6 @@
     <h2 id="devices-title">機器一覧 <span class="count" data-dashboard-region="count">{{ rows|length }}件</span></h2>
     <div class="actions">
       <label class="refresh" hidden><input type="checkbox" data-refresh checked> 自動更新</label>
-      <button class="button" type="button" data-reset-widths hidden>列幅を初期化</button>
       <button class="button" type="button" data-reset-display="{{ url_for('dashboard', table_defaults='1', _anchor='devices') }}" hidden>表示設定を初期化</button>
       <a class="button" href="{{ url_for('devices_csv', **filters) }}">絞り込み結果CSV</a>
       <details class="export-options">
@@ -66,8 +66,6 @@
     </div>
   </div>
   <form class="panel filters device-filters" method="get" action="{{ url_for('dashboard', _anchor='devices') }}">
-    <input type="hidden" name="sort" value="{{ filters.sort }}">
-    <input type="hidden" name="direction" value="{{ filters.direction }}">
     <label>検索<input type="search" name="q" placeholder="名称、IP、MACなど" value="{{ filters.get('q', '') }}" maxlength="256"></label>
     <label>承認状態
       <select name="approval">
@@ -83,6 +81,19 @@
         {% endfor %}
       </select>
     </label>
+    <label>並べ替え
+      <select name="sort" aria-label="並べ替え"><option value="default">既定順</option>
+        {% for key, label, width in sort_columns %}
+        <option value="{{ key }}"{% if filters.sort == key %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>順序
+      <select name="direction" aria-label="順序">
+        <option value="asc"{% if filters.direction == 'asc' %} selected{% endif %}>昇順</option>
+        <option value="desc"{% if filters.direction == 'desc' %} selected{% endif %}>降順</option>
+      </select>
+    </label>
     <div class="actions"><button class="button primary" type="submit">適用</button><a class="button" href="{{ url_for('dashboard', sort=filters.sort, direction=filters.direction, _anchor='devices') }}">解除</a></div>
     <details class="column-filters"{% if column_filters_active %} open{% endif %}>
       <summary>列フィルター</summary>
@@ -94,51 +105,117 @@
       <button class="button" type="submit">列フィルターを適用</button>
     </details>
   </form>
-  <div class="panel device-table-scroll" role="region" aria-label="機器一覧テーブル" aria-describedby="device-table-note" tabindex="0">
-    <table class="device-table">
-      <colgroup>
-        {% for key, label, width in columns %}<col data-column="{{ key }}" width="{{ width }}">{% endfor %}
-      </colgroup>
-      <thead>
-        <tr>
-          {% for key, label, width in columns %}
-          <th scope="col" data-column-heading="{{ key }}"{% if filters.sort == key %} aria-sort="{{ 'ascending' if filters.direction == 'asc' else 'descending' }}"{% endif %} title="{{ label }}">
+  <section class="panel investigation-toolbar" aria-label="機器の一括操作">
+    <div class="actions">
+      <button type="button" class="button" data-select="all">表示中を全選択</button>
+      <button type="button" class="button" data-select="unapproved">未確認機器を選択</button>
+      <button type="button" class="button" data-select="none">選択解除</button>
+      <strong data-selection-count aria-live="polite">0 台選択</strong>
+    </div>
+    <form id="bulk-devices" method="post" class="actions" action="{{ url_for('bulk_approval', **filters) }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button type="submit" name="action" value="approve" class="button primary" data-bulk-action disabled>一括承認</button>
+      <button type="submit" name="action" value="revoke" class="button danger" data-bulk-action disabled>一括承認解除</button>
+      {% if enhanced_discovery %}
+      <button type="submit" name="scope" value="selected" formaction="{{ url_for('request_investigation', **filters) }}" class="button" data-bulk-action disabled>選択した機器を調査</button>
+      <button type="submit" name="scope" value="unapproved" formaction="{{ url_for('request_investigation', **filters) }}" class="button">未確認機器を調査</button>
+      <button type="submit" name="scope" value="insufficient" formaction="{{ url_for('request_investigation', **filters) }}" class="button">型式不明の機器を調査</button>
+      <a class="button" href="{{ url_for('investigations', **filters) }}">調査結果一覧</a>
+      {% endif %}
+    </form>
+    {% if enhanced_discovery %}
+    <p class="sub" data-dashboard-region="investigation-counts">待機中 {{ investigation_counts.queued }} · 調査中 {{ investigation_counts.running }} · 識別成功 {{ investigation_counts.identified }} · 一部取得 {{ investigation_counts.partial }} · 応答なし {{ investigation_counts.no_response }} · 対象外 {{ investigation_counts.excluded }} · 調査エラー {{ investigation_counts.error }} · 中止 {{ investigation_counts.canceled }}</p>
+    {% endif %}
+  </section>
+  <div class="actions accordion-controls">
+    <button class="button" type="button" data-expand-all="true">すべて展開</button>
+    <button class="button" type="button" data-expand-all="false">すべて折りたたむ</button>
+    <button class="button" type="button" data-reset-widths hidden>列幅を初期化</button>
+  </div>
+  <details class="investigation-help">
+    <summary>調査結果の意味</summary>
+    <dl>
+      {% for key, label in investigation_labels.items() %}
+      <div><dt>{{ label }}</dt><dd>{{ investigation_help[key] }}</dd></div>
+      {% endfor %}
+    </dl>
+  </details>
+  <div class="panel device-list" role="region" aria-label="機器一覧テーブル">
+    <table class="device-table" role="table">
+      <colgroup>{% for key, label in columns %}<col class="device-col-{{ key }}" data-column="{{ key }}">{% endfor %}</colgroup>
+      <thead role="rowgroup">
+        <tr role="row">
+          {% for key, label in columns %}
+          <th scope="col" role="columnheader" data-column-heading="{{ key }}"{% if filters.sort == key %} aria-sort="{{ 'ascending' if filters.direction == 'asc' else 'descending' }}"{% endif %}>
             {% if key in sort_links %}
             <a href="{{ sort_links[key] }}">{{ label }}{% if filters.sort == key %}<span aria-hidden="true"> {{ '▲' if filters.direction == 'asc' else '▼' }}</span>{% endif %}</a>
             {% else %}{{ label }}{% endif %}
-            <button type="button" class="column-resize" data-resize-column="{{ key }}" aria-label="{{ label }}の列幅変更" title="ドラッグ、または左右の矢印キーで列幅を変更" hidden></button>
+            {% if key in ['name', 'ip', 'maker', 'model'] %}<button class="column-resize" type="button" data-resize-column="{{ key }}" aria-label="{{ label }}の列幅変更" hidden></button>{% endif %}
           </th>
           {% endfor %}
         </tr>
       </thead>
-      <tbody data-dashboard-region="rows">
+      <tbody role="rowgroup" data-dashboard-region="rows">
         {% for row, values in rows %}
         {% set profile = profiles.get(row.mac) %}
         {% set reported = reported_names.get(row.mac) %}
-        <tr class="device{% if not row.approved %} unapproved{% endif %}{% if not row.online %} offline{% endif %}" data-device-mac="{{ row.mac }}">
-          {% for key, label, width in columns %}
-          <td data-column="{{ key }}"{% if key in values %} title="{{ values[key] }}"{% endif %}>
-            {% if key == 'approval' %}
-            <span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ values[key] }}</span>
-            {% elif key == 'online' %}
-            <span class="badge {{ 'good' if row.online else 'neutral' }}">{{ values[key] }}</span>
-            {% elif key == 'name' %}
-            <h3>{{ values[key] }}</h3>
-            {% elif key == 'details' %}
-            {% include "_device_discovery.html" %}
-            {% elif key == 'actions' %}
+        {% set investigation = investigations.get(row.mac) %}
+        {% set detail = details[row.mac] %}
+        {% set outcome = investigation.outcome if investigation else 'uninvestigated' %}
+        {% set investigable = row.online and row.last_seen_method == 'arp' %}
+        <tr role="row" class="device{% if not row.approved %} unapproved{% endif %}{% if not row.online %} offline{% endif %}" data-device-mac="{{ row.mac }}" data-approved="{{ row.approved }}" data-investigable="{{ 1 if investigable else 0 }}">
+          <td role="cell" class="device-controls">
             <div class="actions device-actions">
+              <button type="button" class="button accordion-toggle" aria-expanded="false" aria-controls="device-details-{{ row.mac }}" aria-label="{{ values.name }}の詳細を展開" data-name="{{ values.name }}"><span aria-hidden="true">▸</span></button>
+              <input type="checkbox" name="mac" value="{{ row.mac }}" form="bulk-devices" data-device-select aria-label="{{ values.name }}（{{ row.mac }}）を選択">
               <a class="button" href="{{ url_for('edit', mac=row.mac, **filters) }}">編集</a>
               <form method="post" action="{{ url_for('change_approval', mac=row.mac, action='revoke' if row.approved else 'approve', **filters) }}" data-confirm="{{ 'この機器の承認を解除しますか？' if row.approved else 'この機器を承認しますか？' }}">
                 <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
                 <button class="button {{ 'danger' if row.approved else 'primary' }}" type="submit">{{ '承認解除' if row.approved else '承認する' }}</button>
               </form>
+              {% if enhanced_discovery %}
+              <form method="post" action="{{ url_for('request_investigation', **filters) }}">
+                <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+                <input type="hidden" name="mac" value="{{ row.mac }}">
+                <button class="button" type="submit"{% if not investigable or outcome in ['queued', 'running'] %} disabled{% endif %}{% if row.online and not investigable %} title="詳細調査には ARP での検出が必要です"{% endif %}>詳細調査</button>
+              </form>
+              {% endif %}
             </div>
-            {% else %}
-            <span class="cell-text{% if key in ['ip', 'mac'] %} mono{% endif %}">{{ values[key] }}</span>
+          </td>
+          {% for key, label in columns[1:] %}
+          <td role="cell" data-column="{{ key }}" data-label="{{ label }}"{% if key == 'name' %} title="{{ values.name }}"{% endif %}>
+            {% if key == 'approval' %}<span class="badge {{ 'neutral' if row.approved else 'warn' }}">{{ values[key] }}</span>
+            {% elif key == 'online' %}<span class="badge {{ 'good' if row.online else 'neutral' }}" title="{{ values.recent }} JST · {{ values.detection_method }}">{{ values[key] }}</span>
+            {% elif key == 'outcome' %}<span class="badge {{ 'good' if outcome == 'identified' else 'warn' if outcome in ['partial', 'error'] else 'neutral' }}" title="{{ investigation_help[outcome] }}">{{ investigation_labels[outcome] }}</span>
+            {% elif key == 'name' %}<h3>{{ values.name }}</h3>
+            {% else %}<span class="device-value{% if key == 'ip' %} mono{% endif %}" title="{{ values[key] }}">{{ values[key] }}</span>
             {% endif %}
           </td>
           {% endfor %}
+        </tr>
+        <tr role="row" class="device-details" id="device-details-{{ row.mac }}" hidden>
+          <td role="cell" colspan="{{ columns|length }}">
+            <dl class="acquired-grid">
+              {{ acquired_field('MACアドレス', values.mac, mono=true) }}
+              {{ acquired_field('機器申告名称', values.reported_name) }}
+              {{ acquired_field('自動識別名称', values.auto_name) }}
+              {{ acquired_field('手動登録名称', row.name or '不明') }}
+              {{ acquired_field('メーカー・製品ブランド', values.maker) }}
+              {{ acquired_field('推定型式', values.model) }}
+              {{ acquired_field('機器種別', values.kind) }}
+              {{ acquired_field('識別確度', values.confidence) }}
+              {{ acquired_field('設置場所', values.location) }}
+              {{ acquired_field('用途', values.purpose) }}
+              {{ acquired_field('初回検出日時（JST）', values.first) }}
+              {{ acquired_field('最終検出日時（JST）', values.recent) }}
+              {{ acquired_field('最終検出方法', values.detection_method) }}
+              {{ acquired_field('備考', values.notes) }}
+            </dl>
+            {% set show_mdns_fields = true %}
+            {% include "_device_discovery.html" %}
+            {% set investigation_title = 'investigation-' ~ row.mac %}
+            {% include "_investigation_detail.html" %}
+          </td>
         </tr>
         {% else %}
         <tr><td colspan="{{ columns|length }}" class="empty">{{ '条件に一致する機器がありません。' if total else '機器はまだ登録されていません。初回スキャン後に表示されます。' }}</td></tr>
@@ -146,11 +223,6 @@
       </tbody>
     </table>
   </div>
-  <dialog class="cell-preview" aria-labelledby="cell-preview-title">
-    <h3 id="cell-preview-title">セルの内容</h3>
-    <p data-cell-preview-value></p>
-    <form method="dialog"><button class="button" type="submit">閉じる</button></form>
-  </dialog>
-  <p id="device-table-note" class="table-note muted">一覧を左右にスクロールすると、残りの列を表示できます。機器申告名称は機器の真正性や安全性を保証するものではありません。</p>
+  <p class="table-note muted">機器申告名称は機器の真正性や安全性を保証するものではありません。</p>
 </section>
 {% endblock %}

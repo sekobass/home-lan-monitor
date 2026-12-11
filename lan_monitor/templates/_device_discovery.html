@@ -1,9 +1,9 @@
 {% from "_device_fields.html" import acquired_field %}
 <details class="device-discovery">
   <summary>mDNS・Bonjour情報</summary>
-  {% if profile or reported or edit_details %}
+  {% if profile or reported or edit_details or show_mdns_fields %}
   <dl class="{{ 'acquired-grid' if edit_details else 'detail-fields' }}">
-    {% if profile or edit_details %}
+    {% if profile or edit_details or show_mdns_fields %}
       {% set hosts = profile.hostnames|join(", ") if profile else '' %}
       {{ acquired_field('ホスト名', hosts or '不明', copy=edit_details) }}
       {{ acquired_field('検出サービス', (profile.services|join(", ") if profile else '') or '不明', mono=true) }}
@@ -13,7 +13,7 @@
       {{ acquired_field('機器申告名称の取得元', reported.source or '不明' if reported else '不明') }}
       {{ acquired_field('機器申告名称の最終取得日時（JST）', reported.observed_at|datetime('不明') if reported else '不明') }}
     {% endif %}
-    {% if profile or edit_details %}
+    {% if profile or edit_details or show_mdns_fields %}
       {{ acquired_field('mDNS情報の最終取得日時（JST）', profile.observed_at|datetime('不明') if profile else '不明') }}
     {% endif %}
     {% if profile %}

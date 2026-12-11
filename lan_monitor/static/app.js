@@ -4,7 +4,17 @@ let confirmingApproval = false;
 let submittingDashboard = false;
 document.addEventListener("submit", (event) => {
   const form = event.target;
-  const message = form.dataset.confirm;
+  let message = form.dataset.confirm;
+  if (form.id === "bulk-devices" && event.submitter?.name === "action") {
+    const approving = event.submitter.value === "approve";
+    const targets = [...document.querySelectorAll("[data-device-select]:checked")]
+      .filter((input) => input.closest(".device").dataset.approved === (approving ? "0" : "1"));
+    if (!targets.length) {
+      event.preventDefault();
+      return;
+    }
+    message = approving ? `${targets.length} 台を一括承認しますか？` : `${targets.length} 台の承認を一括解除しますか？`;
+  }
   if (message) {
     confirmingApproval = true;
     try {
@@ -13,7 +23,7 @@ document.addEventListener("submit", (event) => {
       confirmingApproval = false;
     }
   }
-  if (!event.defaultPrevented && (message || form.closest('[data-dashboard-region="scan-actions"], .device-filters'))) {
+  if (!event.defaultPrevented && (message || form.closest('[data-dashboard-region="scan-actions"], .device-filters, .investigation-toolbar, .device-actions'))) {
     submittingDashboard = true;
   }
 });
@@ -38,121 +48,71 @@ function enableRefresh(checkbox, isBusy, update) {
   }, 30000);
 }
 
-function configureColumns(table, scroll, storageKey) {
-  let widths = {};
+function configureColumns(table, storageKey) {
+  const columns = new Map([...table.querySelectorAll("[data-resize-column]")].map((handle) => {
+    const key = handle.dataset.resizeColumn;
+    return [key, {handle, column: table.querySelector(`col[data-column="${key}"]`)}];
+  }));
+  const defaults = {name: 1.35, ip: 1.05, maker: 1, model: 1};
+  let weights = {...defaults};
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
-    if (saved && typeof saved === "object" && !Array.isArray(saved)) widths = saved;
+    for (const key of columns.keys()) if (saved[key] >= 0.6 && saved[key] <= 2.5) weights[key] = saved[key];
   } catch {
     // Width changes still work without storage.
   }
-  const columns = new Map([...table.querySelectorAll("col[data-column]")].map((column) => [
-    column.dataset.column, {element: column, defaultWidth: Number(column.getAttribute("width"))},
-  ]));
-  const headings = [...table.querySelectorAll("thead th")];
-  const frozen = ["approval", "online", "name"];
-  const compactWidths = [76, 84, 100];
-  const minimumWidths = [66, 72, 84];
-  const minimumFrozenWidth = minimumWidths.reduce((sum, width) => sum + width, 0);
-  const bound = (width, minimum = 84) => Math.min(600, Math.max(minimum, Math.round(width)));
-
-  function requestedWidth(key) {
-    const index = frozen.indexOf(key);
-    if (Number.isFinite(widths[key])) return bound(widths[key], minimumWidths[index]);
-    if (scroll.clientWidth < 600 && index >= 0) return compactWidths[index];
-    return columns.get(key).defaultWidth;
-  }
-
-  function layout() {
-    const desiredFrozen = frozen.map(requestedWidth);
-    const desiredTotal = desiredFrozen.reduce((sum, width) => sum + width, 0);
-    // Leave space for at least part of a scrolling column on compact displays.
-    const frozenLimit = Math.max(minimumFrozenWidth, scroll.clientWidth - 100);
-    for (const [key, column] of columns) {
-      const index = frozen.indexOf(key);
-      let width = requestedWidth(key);
-      if (index >= 0 && desiredTotal > frozenLimit) {
-        const minimum = minimumWidths[index];
-        width = minimum + Math.floor(
-          (width - minimum) * (frozenLimit - minimumFrozenWidth) / (desiredTotal - minimumFrozenWidth)
-        );
-      }
-      column.element.setAttribute("width", width);
-      column.element.style.width = `${width}px`;
-    }
-    const boxes = headings.slice(0, 3).map((heading) => heading.getBoundingClientRect());
-    const offsets = boxes.map((box) => box.width);
-    table.style.setProperty("--fixed-approval-width", `${offsets[0]}px`);
-    table.style.setProperty("--fixed-online-width", `${offsets[1]}px`);
-    scroll.style.setProperty("--fixed-table-width", `${offsets.reduce((sum, width) => sum + width, 0)}px`);
-    scroll.style.setProperty("--table-heading-height", `${boxes[0].height}px`);
-  }
-
-  function saveWidths() {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(widths));
-    } catch {
-      // The current widths remain applied until navigation.
-    }
-  }
-
   const reset = document.querySelector("[data-reset-widths]");
   reset.hidden = false;
-  reset.addEventListener("click", () => {
-    widths = {};
+  const fixed = [...table.querySelectorAll("col")].filter((col) => !columns.has(col.dataset.column));
+  function layout() {
+    const space = table.clientWidth - fixed.reduce((sum, col) => sum + col.getBoundingClientRect().width, 0);
+    const total = Object.values(weights).reduce((sum, weight) => sum + weight, 0);
+    for (const [key, {column}] of columns) column.style.width = `${Math.max(0, space) * weights[key] / total}px`;
+  }
+  function save() {
     try {
-      localStorage.removeItem(storageKey);
+      localStorage.setItem(storageKey, JSON.stringify(weights));
     } catch {
-      // Reset the current table even when storage is unavailable.
+      // Width preferences remain applied until navigation.
     }
+  }
+  reset.addEventListener("click", () => {
+    weights = {...defaults};
+    save();
     layout();
   });
-  let activeDrags = 0;
-  for (const handle of table.querySelectorAll("[data-resize-column]")) {
-    const key = handle.dataset.resizeColumn;
-    const setWidth = (width) => {
-      widths[key] = bound(width, minimumWidths[frozen.indexOf(key)]);
+  let dragging = null;
+  for (const [key, {handle}] of columns) {
+    const resize = (weight) => {
+      weights[key] = Math.max(0.6, Math.min(2.5, weight));
       layout();
     };
     handle.hidden = false;
-    let drag = null;
     handle.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || drag) return;
+      if (event.button !== 0 || dragging) return;
       handle.setPointerCapture(event.pointerId);
-      drag = {pointer: event.pointerId, x: event.clientX, width: requestedWidth(key)};
-      activeDrags += 1;
+      dragging = {id: event.pointerId, x: event.clientX, weight: weights[key]};
     });
     handle.addEventListener("pointermove", (event) => {
-      if (drag?.pointer === event.pointerId) setWidth(drag.width + event.clientX - drag.x);
+      if (dragging?.id === event.pointerId) resize(dragging.weight + (event.clientX - dragging.x) / 160);
     });
     handle.addEventListener("lostpointercapture", (event) => {
-      if (drag?.pointer !== event.pointerId) return;
-      drag = null;
-      activeDrags -= 1;
-      saveWidths();
+      if (dragging?.id !== event.pointerId) return;
+      dragging = null;
+      save();
     });
     handle.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home"].includes(event.key)) return;
       event.preventDefault();
-      if (event.key === "Home") {
-        delete widths[key];
-        layout();
-      } else {
-        const step = event.shiftKey ? 32 : 12;
-        setWidth(requestedWidth(key) + (event.key === "ArrowRight" ? step : -step));
-      }
-      saveWidths();
+      const adjustment = (event.shiftKey ? 0.2 : 0.08) * (event.key === "ArrowRight" ? 1 : -1);
+      resize(event.key === "Home" ? defaults[key] : weights[key] + adjustment);
+      save();
     });
   }
-
   layout();
-  if (typeof ResizeObserver === "function") {
-    const observer = new ResizeObserver(layout);
-    observer.observe(scroll);
-  } else {
-    window.addEventListener("resize", layout);
-  }
-  return () => activeDrags > 0;
+  const observer = new ResizeObserver(layout);
+  observer.observe(table);
+  return () => dragging !== null;
 }
 
 function tablePreferences(form, storageKey) {
@@ -187,13 +147,12 @@ function tablePreferences(form, storageKey) {
 }
 
 function configureDashboard(table, refresh) {
-  const widthKey = "lanDeviceColumnWidths";
+  const widthKey = "lanDeviceSummaryWidths";
   const preferencesKey = "lanDeviceTablePreferences";
   const form = document.querySelector(".device-filters");
   if (tablePreferences(form, preferencesKey)) return;
 
-  const scroll = table.closest(".device-table-scroll");
-  const isResizing = configureColumns(table, scroll, widthKey);
+  const isResizing = configureColumns(table, widthKey);
   const reset = document.querySelector("[data-reset-display]");
   reset.hidden = false;
   reset.addEventListener("click", () => {
@@ -207,19 +166,51 @@ function configureDashboard(table, refresh) {
     window.location.assign(reset.dataset.resetDisplay);
   });
 
-  const preview = document.querySelector(".cell-preview");
+  const rows = () => [...table.querySelectorAll("[data-device-mac]")];
+  function expand(row, open) {
+    const button = row.querySelector(".accordion-toggle");
+    button.setAttribute("aria-expanded", open);
+    button.setAttribute("aria-label", `${button.dataset.name}の詳細を${open ? "折りたたむ" : "展開"}`);
+    button.firstElementChild.textContent = open ? "▾" : "▸";
+    document.getElementById(button.getAttribute("aria-controls")).hidden = !open;
+  }
+  function updateSelection() {
+    const selected = rows().filter((row) => row.querySelector("[data-device-select]").checked);
+    document.querySelector("[data-selection-count]").textContent = `${selected.length} 台選択`;
+    for (const button of document.querySelectorAll("[data-bulk-action]")) {
+      button.disabled = !selected.some((row) => {
+        if (button.value === "approve") return row.dataset.approved === "0";
+        if (button.value === "revoke") return row.dataset.approved === "1";
+        return row.dataset.investigable === "1";
+      });
+    }
+  }
   table.addEventListener("click", (event) => {
-    const text = event.target.closest(".cell-text, td > h3");
-    if (!text || text.scrollWidth <= text.clientWidth || !preview?.showModal || preview.open) return;
-    preview.querySelector("[data-cell-preview-value]").textContent = text.textContent;
-    preview.showModal();
+    const button = event.target.closest(".accordion-toggle");
+    if (button) expand(button.closest(".device"), button.getAttribute("aria-expanded") !== "true");
   });
+  table.addEventListener("change", (event) => {
+    if (event.target.matches("[data-device-select]")) updateSelection();
+  });
+  for (const button of document.querySelectorAll("[data-expand-all]")) {
+    button.addEventListener("click", () => rows().forEach((row) => expand(row, button.dataset.expandAll === "true")));
+  }
+  for (const button of document.querySelectorAll("[data-select]")) {
+    button.addEventListener("click", () => {
+      for (const row of rows()) {
+        row.querySelector("[data-device-select]").checked = button.dataset.select === "all" ||
+          (button.dataset.select === "unapproved" && row.dataset.approved === "0");
+      }
+      updateSelection();
+    });
+  }
+  updateSelection();
 
   const applied = new URLSearchParams(new FormData(form)).toString();
   const isBusy = () => confirmingApproval || submittingDashboard || isResizing() ||
-    document.activeElement?.closest(".device-filters, .column-resize:focus-visible, .device-actions :focus-visible") ||
+    document.activeElement?.closest(".device-filters, .column-resize:focus-visible, .device-actions form :focus-visible") ||
     new URLSearchParams(new FormData(form)).toString() !== applied ||
-    document.querySelector(".export-options[open], .cell-preview[open]");
+    document.querySelector(".export-options[open]");
 
   let requesting = false;
   enableRefresh(refresh, isBusy, async () => {
@@ -239,21 +230,31 @@ function configureDashboard(table, refresh) {
         current, fresh.querySelector(`[data-dashboard-region="${current.dataset.dashboardRegion}"]`),
       ]);
       if (regions.some(([, next]) => !next)) return;
-      const expanded = new Set(
-        [...table.querySelectorAll(".device-discovery[open]")].map((detail) => detail.closest("[data-device-mac]").dataset.deviceMac)
-      );
-      const focusedMac = document.activeElement?.closest(".device-discovery > summary")?.closest("[data-device-mac]")?.dataset.deviceMac;
+      const state = new Map(rows().map((row) => {
+        const button = row.querySelector(".accordion-toggle");
+        return [row.dataset.deviceMac, {
+          expanded: button.getAttribute("aria-expanded") === "true",
+          mdns: row.nextElementSibling.querySelector(".device-discovery").open,
+          selected: row.querySelector("[data-device-select]").checked,
+        }];
+      }));
+      const active = document.activeElement;
+      const focusSelector = active.matches(".accordion-toggle, [data-device-select]") ?
+        (active.matches(".accordion-toggle") ? ".accordion-toggle" : "[data-device-select]") : null;
+      const focusedMac = active.closest(".device")?.dataset.deviceMac;
       const windowPosition = [window.scrollX, window.scrollY];
-      const tablePosition = [scroll.scrollLeft, scroll.scrollTop];
-      let focusTarget;
-      for (const row of fresh.querySelectorAll("[data-device-mac]")) {
-        const detail = row.querySelector(".device-discovery");
-        if (expanded.has(row.dataset.deviceMac)) detail.open = true;
-        if (row.dataset.deviceMac === focusedMac) focusTarget = detail.querySelector("summary");
-      }
       for (const [current, next] of regions) current.replaceWith(next);
-      focusTarget?.focus({preventScroll: true});
-      scroll.scrollTo(...tablePosition);
+      for (const row of rows()) {
+        const previous = state.get(row.dataset.deviceMac);
+        if (!previous) continue;
+        expand(row, previous.expanded);
+        row.nextElementSibling.querySelector(".device-discovery").open = previous.mdns;
+        row.querySelector("[data-device-select]").checked = previous.selected;
+        if (focusSelector && row.dataset.deviceMac === focusedMac) {
+          row.querySelector(focusSelector).focus({preventScroll: true});
+        }
+      }
+      updateSelection();
       window.scrollTo(...windowPosition);
     } catch {
       // Keep the current dashboard when the next snapshot is unavailable.

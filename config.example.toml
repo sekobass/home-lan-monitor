@@ -3,10 +3,18 @@ network = "192.168.3.0/24"
 # 空欄なら Web の IP を持つインターフェースを優先して1つ選択します。
 # 固定する例: interface = "eth0"
 interface = ""
-interval_seconds = 300
+interval_seconds = 60
 timeout_seconds = 60
+offline_after_seconds = 900
 mdns_enabled = true
 mdns_timeout_seconds = 8
+enhanced_discovery = true
+auto_investigation_limit = 4
+investigation_failure_retry_seconds = 300
+investigation_refresh_seconds = 86400
+investigation_reconnect_cooldown_seconds = 60
+auxiliary_presence = true
+auxiliary_tcp_ports = [4070, 443, 80]
 
 [web]
 host = "192.168.3.55"

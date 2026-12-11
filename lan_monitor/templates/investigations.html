@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}詳細調査結果 | 自宅LAN監視{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <h1>詳細調査結果</h1>
+  <div class="actions">
+    <label class="refresh" hidden><input type="checkbox" data-refresh checked> 自動更新</label>
+    <a class="button" href="{{ back_url }}">機器一覧</a>
+  </div>
+</div>
+<div class="panel investigation-toolbar">
+  <p>待機 {{ counts.queued }} · 調査中 {{ counts.running }} · 識別成功 {{ counts.identified }} · 一部取得 {{ counts.partial }} · 応答なし {{ counts.no_response }} · 対象外 {{ counts.excluded }} · 調査エラー {{ counts.error }} · 中止 {{ counts.canceled }}</p>
+  {% if counts.queued or counts.running %}
+  <form method="post" action="{{ url_for('cancel_investigation', **filters) }}" data-confirm="待機中と実行中の詳細調査を中止しますか？">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <button class="button" type="submit">すべての調査を中止</button>
+  </form>
+  {% endif %}
+</div>
+{% for job in jobs %}
+{% set device = devices.get(job.mac) %}
+<article class="panel investigation-result">
+  <h2>{{ device.name or job.mac }}</h2>
+  <p class="sub">{{ job.mac }} · {{ labels[job.outcome] }} · 受付 {{ job.requested_at|datetime }}（JST）</p>
+  {% for item in evidence.get(job.mac, []) %}
+    {% if item.name or item.model %}<p class="sub">保存済み {{ item.name }} {{ item.model }} · {{ item.observed_at|datetime }}（JST）</p>{% endif %}
+  {% endfor %}
+  {% if job.message %}<p class="sub">{{ job.message }}</p>{% endif %}
+  <div class="actions">
+    <a class="button" href="{{ url_for('edit', mac=job.mac, _anchor='investigation-title', **filters) }}">機器詳細</a>
+    {% if job.state in ['queued', 'running'] %}
+    <form method="post" action="{{ url_for('cancel_investigation', **filters) }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <input type="hidden" name="mac" value="{{ job.mac }}">
+      <button class="button" type="submit">中止</button>
+    </form>
+    {% endif %}
+  </div>
+</article>
+{% else %}
+<p>調査した機器はまだありません。</p>
+{% endfor %}
+{% endblock %}

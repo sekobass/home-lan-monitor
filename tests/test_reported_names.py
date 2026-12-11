@@ -37,9 +37,9 @@ class ReportedNameTests(unittest.TestCase):
 
     def scan(self, lines, now, observations=None):
         observations = self.observations if observations is None else observations
-        targets = self.store.complete_scan(observations, now, True)
+        owners, ignored, new_macs, _ = self.store.complete_scan(observations, now, True)
         with patch("lan_monitor.mdns._command", return_value="\n".join(lines)):
-            profiles = discover(self.config, observations, *targets, now)
+            profiles = discover(self.config, observations, owners, ignored, new_macs, now)
         self.store.save_mdns_profiles(profiles, now)
         return profiles
 
@@ -156,15 +156,15 @@ class ReportedNameTests(unittest.TestCase):
         self.assertEqual(len(self.store.events("approve")), 1)
         self.assertEqual(self.store.reported_names()[A]["name"], EARLY_NAME)
 
-    def test_table_has_17_columns_and_reported_name_search_sort_and_filter(self):
+    def test_reported_name_in_accordion_can_be_searched_sorted_and_filtered(self):
         self.scan([amazon(IP, LATE_NAME), amazon(NEXT_IP, EARLY_NAME)], 1000)
         client = self.client()
         html = self.request(client, "/?sort=reported_name").get_data(as_text=True)
-        self.assertEqual(html.count('scope="col"'), 17)
-        self.assertLess(html.index('data-column-heading="mac"'), html.index('data-column-heading="reported_name"'))
-        self.assertLess(html.index('data-column-heading="reported_name"'), html.index('data-column-heading="maker"'))
+        self.assertEqual(html.count('scope="col"'), 8)
+        self.assertIn('<tr role="row" class="device-details"', html)
+        self.assertLess(html.index('<dt>MACアドレス</dt>'), html.index('<dt>機器申告名称</dt>'))
         self.assertLess(html.index(EARLY_NAME), html.index(LATE_NAME))
-        self.assertIn('data-column-heading="reported_name" aria-sort="ascending"', html)
+        self.assertIn('<option value="reported_name" selected>', html)
         html = self.request(client, "/?sort=reported_name&direction=desc").get_data(as_text=True)
         self.assertLess(html.index(LATE_NAME), html.index(EARLY_NAME))
         for key in ("q", "filter_reported_name"):

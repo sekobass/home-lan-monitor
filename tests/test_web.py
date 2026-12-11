@@ -5,18 +5,22 @@ import json
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from werkzeug.security import generate_password_hash
 
 from lan_monitor.auth import Auth
+from lan_monitor.investigation import Investigator
+from lan_monitor.lan_probe import Endpoint, Evidence, identify
 from lan_monitor.mdns import Profile
 from lan_monitor.reported_names import ReportedName
 from lan_monitor.store import Store, timestamp
 from lan_monitor.web import create_app
 
-from .test_monitor import A, B, config_at, observed
+from .test_investigation import description, spotify_response, ssdp_packet
+from .test_monitor import A, B, C, config_at, observed
 
 PASSWORD = "test-only dashboard password"
 TOKEN = re.compile(r'name="_csrf" value="([^"]+)"')
@@ -61,13 +65,154 @@ class WebTests(unittest.TestCase):
         return self.csrf("/")
 
     def test_all_management_routes_require_login(self):
-        for url in ("/", "/history", "/devices.csv", "/history.csv", f"/devices/{A}/edit"):
+        for url in ("/", "/history", "/devices.csv", "/history.csv", "/investigations", f"/devices/{A}/edit"):
             response = self.request(url)
             self.assertEqual((response.status_code, response.location), (303, "/login"))
-        for url in ("/scan", "/notifications/test", f"/devices/{A}/approve"):
+        for url in ("/scan", "/notifications/test", "/investigations/request", "/investigations/cancel",
+                    "/devices/approval", f"/devices/{A}/approve"):
             self.assertEqual(self.request(url, "POST").status_code, 303)
         self.assertEqual(self.store.status()["scan_requested"], 0)
         self.assertEqual(self.store.device(A)["approved"], 0)
+
+    def test_bulk_approval_is_authenticated_idempotent_and_accepts_offline_devices(self):
+        token = self.login()
+        last_seen = self.store.device(B)['last_seen']
+        for interval in (300, 600, 900):
+            self.store.complete_scan(observed(A), last_seen + interval, False)
+        self.assertFalse(self.store.device(B)["online"])
+        data = {"mac": [A, B, B, "missing"], "action": "approve"}
+        self.assertEqual(self.request("/devices/approval", "POST", data).status_code, 400)
+        data["_csrf"] = token
+        for _ in range(2):
+            self.assertEqual(self.request("/devices/approval", "POST", data).status_code, 303)
+        self.assertEqual(len(self.store.events("approve")), 2)
+        self.assertEqual(self.store.device(B)["approved"], 1)
+        data["action"] = "revoke"
+        self.assertEqual(self.request("/devices/approval", "POST", data).status_code, 303)
+        self.assertEqual(self.store.device(B)["approved"], 0)
+        self.assertEqual(len(self.store.events("revoke")), 2)
+        self.assertEqual(self.request("/investigations/request", "POST", {"_csrf": token, "mac": B}).status_code, 303)
+        self.assertNotIn(B, self.store.investigation_data()[0])
+
+    def test_auxiliary_presence_visible_in_online_filter_edit_and_csv_without_enrichment(self):
+        token = self.login()
+        ip = next(iter(observed(A)[A].ips))
+        self.store.complete_scan(observed(B), timestamp() + 60, False, auxiliary={A: ip})
+        dashboard = self.request("/?online=1").get_data(as_text=True)
+        self.assertIn("補助オンライン", dashboard)
+        self.assertIn("TCP と近隣キャッシュ", dashboard)
+        self.assertIn('data-investigable="0"', dashboard.split(f'data-device-mac="{A}"', maxsplit=1)[1].split(">", 1)[0])
+        edit = self.request(f"/devices/{A}/edit").get_data(as_text=True)
+        self.assertIn("最終検出方法", edit)
+        self.assertIn("TCP と近隣キャッシュ", edit)
+        self.assertIn("補助オンライン", self.request("/devices.csv").data.decode("utf-8-sig"))
+        self.assertEqual(self.request("/investigations/request", "POST", {"_csrf": token, "mac": A}).status_code, 303)
+        self.assertNotIn(A, self.store.investigation_data()[0])
+
+    def test_discovery_transports_to_auto_manual_sqlite_dashboard_edit_and_csv(self):
+        self.login()
+        extra = "00:11:22:33:44:dd"
+        devices = observed(A, B, C, extra)
+        ips = {mac: next(iter(record.ips)) for mac, record in devices.items()}
+        now = timestamp()
+        owners, _, new_macs, _ = self.store.complete_scan(devices, now, False)
+        self.store.save_device(B, "既存ルーター", "廊下", "", "")
+        profiles = {extra: Profile({}, (), ("_spotify-connect._tcp",), "不明", "不明", "不明", "不明", "低", (),
+                                   spotify_endpoints=((ips[extra], 4070, "/spotifyConnect"),))}
+        worker = Investigator(self.config, self.store, lambda: now)
+        worker.publish(owners, profiles, new_macs, {mac: ("wlan0", str(self.config.host)) for mac in devices})
+        self.assertEqual(self.store.enqueue_investigations([C], now, True), 1)
+        worker.queue_automatic(worker.snapshot)
+        port = 52869
+        description_endpoint = Endpoint(port, "/simplecfg.xml")
+        udp_packets = [(ssdp_packet(f"http://192.168.11.100:{port}/simplecfg.xml"), (ips[mac], 1900)) for mac in (B, C)]
+
+        def http(interface, source, ip, endpoint, deadline, spotify=False):
+            self.assertEqual(interface, "wlan0")
+            if spotify:
+                self.assertEqual((ip, endpoint), (ips[extra], Endpoint(4070, "/spotifyConnect")))
+                return spotify_response(), ""
+            self.assertIn(ip, {ips[B], ips[C]})
+            self.assertEqual(endpoint, description_endpoint)
+            xml = description("WSR-1166DHPL2" if ip == ips[B] else "WSR-1166DHPL")
+            xml = xml.decode().replace("BUFFALO INC.", "Buffalo Technology (USA), Inc.")
+            return ('<?xml version="1.0" encoding="Shift_JIS"?>' + xml).encode("cp932"), ""
+
+        def netbios(_interface, _source, ip, _deadline):
+            if ip == ips[A]:
+                return identify("netbios", 137, clues=["LT-V200-ABCDEF"])
+            raise TimeoutError
+
+        with patch("lan_monitor.investigation.verify_owner", return_value=True), \
+             patch("lan_monitor.investigation.query_netbios", side_effect=netbios), \
+             patch("lan_monitor.lan_probe.socket.socket") as udp, \
+             patch("lan_monitor.investigation.get_http", side_effect=http), \
+             patch("lan_monitor.investigation.open_tcp", side_effect=ConnectionRefusedError):
+            udp.return_value.__enter__.return_value.recvfrom.side_effect = udp_packets + [TimeoutError]
+            for _ in devices:
+                worker.execute(self.store.claim_investigation(now), worker.snapshot)
+
+        states, evidence = self.store.investigation_data()
+        models = {A: "LT-V200", B: "WSR-1166DHPL2", C: "WSR-1166DHPL", extra: "Echo Dot"}
+        dashboard = self.request("/").get_data(as_text=True)
+        exported = list(csv.DictReader(io.StringIO(self.request("/devices.csv").data.decode("utf-8-sig"))))
+        for mac, model in models.items():
+            self.assertEqual(states[mac]["outcome"], "identified")
+            self.assertIn(model, {item["model"] for item in evidence[mac]})
+            self.assertIn(model, self.request(f"/devices/{mac}/edit").get_data(as_text=True))
+            start = dashboard.index(f'data-device-mac="{mac}"')
+            self.assertIn(model, dashboard[start:dashboard.index("</tr>", start)])
+            details = dashboard.index(f'id="device-details-{mac}"')
+            self.assertIn(model, dashboard[details:dashboard.index("</tr>", details)])
+            self.assertEqual(next(row for row in exported if row["MACアドレス"] == mac)["推定型式"], model)
+        self.assertFalse(states[B]["manual"])
+        self.assertTrue(states[C]["manual"])
+        self.assertIn("BUFFALO WSR-1166DHPL2（既存ルーター）", dashboard)
+        self.assertIn("リビング", dashboard)
+        self.assertEqual(self.store.device(B)["name"], "既存ルーター")
+        # A subsequent failed investigation retains the previous product in every view.
+        now += 61
+        self.store.complete_scan(devices, now, False)
+        self.assertEqual(self.store.enqueue_investigations([B], now, True), 1)
+        self.store.finish_investigation(self.store.claim_investigation(now), ips[B], now, [], "応答なし")
+        self.assertIn("BUFFALO WSR-1166DHPL2（既存ルーター）", self.request("/").get_data(as_text=True))
+        self.assertEqual(self.store.investigation_data()[0][B]["outcome"], "no_response")
+
+    def test_investigation_requests_results_cancel_and_names_in_csv(self):
+        token = self.login()
+        self.store.approval(B, True, timestamp())
+        self.assertEqual(self.request("/investigations/request", "POST", {"scope": "unapproved"}).status_code, 400)
+        self.assertEqual(self.request("/investigations/request", "POST", {
+            "_csrf": token, "scope": "unapproved",
+        }).status_code, 303)
+        states, _ = self.store.investigation_data()
+        self.assertEqual(set(states), {A})
+        now = timestamp()
+        job = self.store.claim_investigation(now)
+        self.store.finish_investigation(job, "192.168.3.170", now, [
+            Evidence("spotify", 4070, "Echo", "Amazon", "Echo Dot", "スピーカー", "高", "所有者のリビング"),
+        ], "取得完了")
+        self.assertEqual(self.request("/investigations/request", "POST", {
+            "_csrf": token, "scope": "insufficient",
+        }).status_code, 303)
+        self.assertEqual(self.store.investigation_data()[0][B]["state"], "queued")
+        self.assertEqual(self.request("/investigations/cancel", "POST", {
+            "_csrf": token, "mac": B,
+        }).status_code, 303)
+        self.assertEqual(self.store.investigation_data()[0][B]["state"], "canceled")
+        result = self.request("/investigations?sort=model").get_data(as_text=True)
+        for label in ("調査結果", "Echo Dot", "取得完了", "中止"):
+            self.assertIn(label, result)
+        detail = self.request(f"/devices/{A}/edit").get_data(as_text=True)
+        for label in ("Spotify Connect", "所有者のリビング", "最終取得成功日時", "4070/TCP"):
+            self.assertIn(label, detail)
+        exported = self.request("/devices.csv").data
+        self.assertTrue(exported.startswith(b"\xef\xbb\xbf"))
+        self.assertIn("Echo Dot".encode(), exported)
+        self.assertNotIn("所有者のリビング".encode(), exported)
+        self.assertIn("所有者のリビング".encode(), self.request("/devices.csv", "POST", {
+            "_csrf": token, "include_reported_name": "1",
+        }).data)
 
     def test_login_logout_and_client_network_and_host_restrictions(self):
         self.assertEqual(self.request("/login", address="10.10.0.4").status_code, 403)
@@ -170,8 +315,9 @@ class WebTests(unittest.TestCase):
         self.assertCountEqual(copyable, ["現在のIPアドレス", "MACアドレス", "機器申告名称", "ホスト名"])
 
     def test_edit_marks_offline_ip_as_last_seen_and_missing_fields_as_unknown(self):
-        for index in range(3):
-            self.store.complete_scan(observed(A), timestamp() + index, False)
+        last_seen = self.store.device(B)['last_seen']
+        for interval in (300, 600, 900):
+            self.store.complete_scan(observed(A), last_seen + interval, False)
         self.login()
         edit = self.request(f"/devices/{B}/edit").get_data(as_text=True)
         self.assertIn("<dt>最終検出IPアドレス</dt>", edit)

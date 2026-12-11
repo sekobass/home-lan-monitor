@@ -12,6 +12,14 @@ INTERFACE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}")
 
 
 @dataclass(frozen=True)
+class InvestigationPolicy:
+    auto_limit: int = 4
+    failure_retry: int = 300
+    refresh_interval: int = 86400
+    reconnect_cooldown: int = 60
+
+
+@dataclass(frozen=True)
 class Config:
     database: Path
     auth_file: Path
@@ -23,6 +31,11 @@ class Config:
     port: int
     mdns_enabled: bool = True
     mdns_timeout: int = 8
+    enhanced_discovery: bool = True
+    offline_after: int = 900
+    investigation: InvestigationPolicy = InvestigationPolicy()
+    auxiliary_presence: bool = True
+    auxiliary_tcp_ports: tuple[int, ...] = (4070, 443, 80)
 
     @classmethod
     def load(cls, path):
@@ -34,10 +47,14 @@ class Config:
         network = ipaddress.IPv4Network(monitor["network"])
         host = ipaddress.IPv4Address(web["host"])
         interface = monitor.get("interface", "")
-        interval = monitor.get("interval_seconds", 300)
+        interval = monitor.get("interval_seconds", 60)
         timeout = monitor.get("timeout_seconds", 60)
+        offline_after = monitor.get("offline_after_seconds", 900)
         mdns_enabled = monitor.get("mdns_enabled", True)
         mdns_timeout = monitor.get("mdns_timeout_seconds", 8)
+        enhanced_discovery = monitor.get("enhanced_discovery", True)
+        auxiliary_presence = monitor.get("auxiliary_presence", True)
+        auxiliary_tcp_ports = monitor.get("auxiliary_tcp_ports", [4070, 443, 80])
         port = web.get("port", 8081)
         if (
             not any(network.subnet_of(block) for block in (
@@ -53,15 +70,35 @@ class Config:
             or (interface and not INTERFACE.fullmatch(interface))
             or type(interval) is not int or not 5 <= interval <= 86400
             or type(timeout) is not int or not 1 <= timeout <= 300
+            or type(offline_after) is not int or not 5 <= offline_after <= 604800
             or type(mdns_enabled) is not bool
             or type(mdns_timeout) is not int or not 1 <= mdns_timeout <= 15
+            or type(enhanced_discovery) is not bool
+            or type(auxiliary_presence) is not bool
+            or not isinstance(auxiliary_tcp_ports, list) or len(auxiliary_tcp_ports) > 8
+            or any(type(port) is not int or not 1 <= port <= 65535 for port in auxiliary_tcp_ports)
             or type(port) is not int or not 1024 <= port <= 65535
         ):
             raise ValueError("監視ネットワーク、Webアドレス、ポート、または間隔の設定が無効です")
+        defaults = InvestigationPolicy()
+        settings = (
+            ("auto_investigation_limit", "auto_limit", 0, 16),
+            ("investigation_failure_retry_seconds", "failure_retry", 5, 604800),
+            ("investigation_refresh_seconds", "refresh_interval", 5, 604800),
+            ("investigation_reconnect_cooldown_seconds", "reconnect_cooldown", 5, 604800),
+        )
+        values = {}
+        for key, field, minimum, maximum in settings:
+            value = monitor.get(key, getattr(defaults, field))
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{key} は {minimum}～{maximum} の整数を指定してください")
+            values[field] = value
         return cls(
             path.parent / data["storage"]["database"],
             path.parent / web["auth_file"],
-            network, interface, interval, timeout, host, port, mdns_enabled, mdns_timeout,
+            network, interface, interval, timeout, host, port, mdns_enabled, mdns_timeout, enhanced_discovery,
+            offline_after, InvestigationPolicy(**values),
+            auxiliary_presence, tuple(dict.fromkeys(auxiliary_tcp_ports)),
         )
 
 
