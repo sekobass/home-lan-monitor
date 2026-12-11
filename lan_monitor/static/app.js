@@ -23,7 +23,7 @@ document.addEventListener("submit", (event) => {
       confirmingApproval = false;
     }
   }
-  if (!event.defaultPrevented && (message || form.closest('[data-dashboard-region="scan-actions"], .device-filters, .investigation-toolbar, .device-actions'))) {
+  if (!event.defaultPrevented && (message || form.closest('[data-dashboard-region="scan-actions"], .device-filters, .investigation-toolbar, .device-actions, .device-details'))) {
     submittingDashboard = true;
   }
 });
@@ -181,6 +181,7 @@ function configureDashboard(table, refresh) {
       button.disabled = !selected.some((row) => {
         if (button.value === "approve") return row.dataset.approved === "0";
         if (button.value === "revoke") return row.dataset.approved === "1";
+        if (button.value === "delete") return row.dataset.deletable === "1";
         return row.dataset.investigable === "1";
       });
     }
@@ -199,7 +200,8 @@ function configureDashboard(table, refresh) {
     button.addEventListener("click", () => {
       for (const row of rows()) {
         row.querySelector("[data-device-select]").checked = button.dataset.select === "all" ||
-          (button.dataset.select === "unapproved" && row.dataset.approved === "0");
+          (button.dataset.select === "unapproved" && row.dataset.approved === "0") ||
+          (button.dataset.select === "unknown-offline" && row.dataset.deleteUnknown === "1");
       }
       updateSelection();
     });
@@ -208,7 +210,7 @@ function configureDashboard(table, refresh) {
 
   const applied = new URLSearchParams(new FormData(form)).toString();
   const isBusy = () => confirmingApproval || submittingDashboard || isResizing() ||
-    document.activeElement?.closest(".device-filters, .column-resize:focus-visible, .device-actions form :focus-visible") ||
+    document.activeElement?.closest(".device-filters, .column-resize:focus-visible, .device-actions form :focus-visible, .device-details form :focus-visible") ||
     new URLSearchParams(new FormData(form)).toString() !== applied ||
     document.querySelector(".export-options[open]");
 
