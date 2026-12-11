@@ -74,6 +74,70 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.store.status()["scan_requested"], 0)
         self.assertEqual(self.store.device(A)["approved"], 0)
 
+    def offline_for_deletion(self, *remaining):
+        seen = self.store.device(B)["last_seen"]
+        for delta in (300, 600, 900):
+            self.store.complete_scan(observed(*remaining), seen + delta, False)
+        return seen
+
+    def deletion_preview(self, token, macs):
+        response = self.request("/devices/delete", "POST", {"_csrf": token, "mac": macs})
+        self.assertEqual(response.status_code, 200)
+        page = response.get_data(as_text=True)
+        match = re.search(r'name="confirmation" value="([^"]+)"', page)
+        self.assertIsNotNone(match)
+        return page, html.unescape(match[1])
+
+    def test_delete_requires_login_csrf_and_confirmation(self):
+        self.assertEqual(self.request("/devices/delete", "POST").status_code, 303)
+        token = self.login()
+        self.offline_for_deletion(A)
+        self.assertEqual(self.request("/devices/delete", "POST", {"mac": B}).status_code, 400)
+        self.assertEqual(self.request("/devices/delete", "GET").status_code, 405)
+        page, signed = self.deletion_preview(token, [B, B, A])
+        self.assertIn("1 台を削除する", page)
+        self.assertIn(B, page)
+        self.assertIsNotNone(self.store.device(B))
+        self.assertEqual(self.request("/devices/delete", "POST", {"_csrf": token, "confirmation": signed + "x"}).status_code, 303)
+        self.assertIsNotNone(self.store.device(B))
+        self.assertEqual(self.request("/devices/delete", "POST", {"_csrf": token, "confirmation": signed}).status_code, 303)
+        self.assertIsNone(self.store.device(B))
+        self.assertIsNotNone(self.store.device(A))
+        self.assertEqual(len(self.store.events("delete")), 1)
+        self.assertIn(B, self.store.events("delete")[0]["detail"])
+        self.assertEqual(self.request("/history?kind=delete").status_code, 200)
+
+    def test_delete_bulk_skips_reconnected_or_approved_after_preview(self):
+        token = self.login()
+        now = self.store.device(B)["last_seen"]
+        self.store.complete_scan(observed(A, B, C), now, False)
+        self.offline_for_deletion()
+        page, signed = self.deletion_preview(token, [A, B, C])
+        self.assertIn("3 台を削除する", page)
+        self.store.complete_scan(observed(A), now + 901, False)
+        self.store.approval(B, True, now + 901)
+        response = self.request("/devices/delete", "POST", {"_csrf": token, "confirmation": signed})
+        self.assertEqual(response.status_code, 303)
+        self.assertIsNotNone(self.store.device(A))
+        self.assertIsNotNone(self.store.device(B))
+        self.assertIsNone(self.store.device(C))
+        self.assertEqual(len(self.store.events("delete")), 1)
+
+    def test_delete_signed_preview_cannot_be_reused_after_reappearance(self):
+        token = self.login()
+        now = self.offline_for_deletion(A)
+        _, signed = self.deletion_preview(token, [B])
+        data = {"_csrf": token, "confirmation": signed}
+        self.assertEqual(self.request("/devices/delete", "POST", data).status_code, 303)
+        self.store.complete_scan(observed(A, B), now + 901, True)
+        self.assertFalse(self.store.device(B)["approved"])
+        self.assertEqual(len([r for r in self.store.events("new") if r["mac"] == B]), 1)
+        for delta in (1201, 1501, 1801):
+            self.store.complete_scan(observed(A), now + delta, False)
+        self.assertFalse(self.store.device(B)["online"])
+        self.assertEqual(self.request("/devices/delete", "POST", data).status_code, 303)
+        self.assertIsNotNone(self.store.device(B))
+
     def test_bulk_approval_is_authenticated_idempotent_and_accepts_offline_devices(self):
         token = self.login()
         last_seen = self.store.device(B)['last_seen']
