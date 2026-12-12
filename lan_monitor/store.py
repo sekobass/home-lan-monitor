@@ -15,6 +15,8 @@ from .scanner import UNKNOWN
 
 DETECTED_ARP = "arp"
 DETECTED_AUXILIARY = "tcp_neigh"
+DETECTED_NEIGHBOR = "reachable_neigh"
+DETECTED_DHCP = "dhcp_request"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
@@ -334,7 +336,14 @@ class Store:
                 "UPDATE monitor_status SET scan_requested = 1 WHERE id = 1 AND started_at IS NULL AND scan_requested = 0"
             ).rowcount == 1
 
-    def complete_scan(self, observations, now, notify, *, interval=300, offline_after=900, auxiliary=None):
+    def complete_scan(self, observations, now, notify, *, interval=300, offline_after=900, auxiliary=None,
+                      neighbors=None, dhcp=None):
+        arp_observations = observations
+        neighbors = neighbors or {}
+        occupied = {ip for observation in observations.values() for ip in observation.ips}
+        neighbors = {mac: observation for mac, observation in neighbors.items()
+                     if mac not in observations and not (observation.ips & occupied)}
+        observations = {**observations, **neighbors}
         minimum_misses = (offline_after + interval - 1) // interval
         with self.connection(write=True) as db:
             status = db.execute("SELECT initialized FROM monitor_status WHERE id = 1").fetchone()
@@ -344,11 +353,12 @@ class Store:
             reconnected = set()
             for mac, observation in observations.items():
                 ips = ip_set(observation.ips)
+                method = DETECTED_NEIGHBOR if mac in neighbors else DETECTED_ARP
                 old = devices.pop(mac, None)
                 if old is None:
                     db.execute(
-                        "INSERT INTO devices (mac, ips, vendor, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)",
-                        (mac, ips, observation.vendor, now, now),
+                        "INSERT INTO devices (mac, ips, vendor, first_seen, last_seen, last_seen_method) VALUES (?, ?, ?, ?, ?, ?)",
+                        (mac, ips, observation.vendor, now, now, method),
                     )
                     self._event(db, now, "new", mac, "初回登録" if initial else "", new_ips=ips)
                     if notify and not initial:
@@ -356,7 +366,7 @@ class Store:
                     continue
                 if old["ips"] != ips:
                     self._event(db, now, "ip_changed", mac, old_ips=old["ips"], new_ips=ips)
-                if old["misses"] or not old["online"] or old["last_seen_method"] == DETECTED_AUXILIARY:
+                if old["misses"] or not old["online"] or old["last_seen_method"] != DETECTED_ARP:
                     reconnected.add(mac)
                 notify_on_return = self._record_return(db, old, now, notify)
                 # Existing installations have one stored MAC maker field and
@@ -365,7 +375,7 @@ class Store:
                 db.execute(
                     """UPDATE devices SET ips = ?, vendor = ?, last_seen = ?, last_seen_method = ?, online = 1,
                        misses = 0, notify_on_return = ? WHERE mac = ?""",
-                    (ips, vendor, now, DETECTED_ARP, notify_on_return, mac),
+                    (ips, vendor, now, method, notify_on_return, mac),
                 )
             if auxiliary:
                 arp_ips = {ip for observation in observations.values() for ip in observation.ips}
@@ -389,14 +399,41 @@ class Store:
                 db.execute("UPDATE devices SET misses = ?, online = ? WHERE mac = ?", (misses, int(not offline), mac))
                 if offline:
                     self._event(db, now, "offline", mac)
+            dhcp_new = 0
+            for mac, (seen, hostname) in (dhcp or {}).items():
+                old = db.execute("SELECT * FROM devices WHERE mac = ?", (mac,)).fetchone()
+                if old is None:
+                    # A client request proves that a MAC sent a packet, not that
+                    # the requested IPv4 address was allocated or is reachable.
+                    db.execute(
+                        """INSERT INTO devices (mac, ips, vendor, first_seen, last_seen, last_seen_method, online)
+                           VALUES (?, '[]', ?, ?, ?, ?, 0)""",
+                        (mac, UNKNOWN, seen, seen, DETECTED_DHCP),
+                    )
+                    self._event(db, seen, "new", mac, "DHCP要求（IP未確認）")
+                    dhcp_new += 1
+                    if notify and not initial:
+                        self._enqueue(db, "new", now, mac)
+                elif old["last_seen_method"] == DETECTED_DHCP and seen > old["last_seen"]:
+                    db.execute("UPDATE devices SET last_seen = ? WHERE mac = ?", (seen, mac))
+                if hostname:
+                    db.execute(
+                        """INSERT INTO device_reported_names (mac, name, source, priority, observed_at)
+                           VALUES (?, ?, 'DHCP ホスト名', 0, ?)
+                           ON CONFLICT(mac) DO UPDATE SET name = excluded.name, source = excluded.source,
+                               priority = excluded.priority, observed_at = excluded.observed_at
+                           WHERE device_reported_names.priority = 0
+                             AND excluded.observed_at >= device_reported_names.observed_at""",
+                        (mac, hostname, seen),
+                    )
             if initial and notify:
-                self._enqueue(db, "initial", now, count=len(observations))
+                self._enqueue(db, "initial", now, count=len(observations) + dhcp_new)
             db.execute(
                 """UPDATE monitor_status SET initialized = 1, heartbeat = ?, last_scan = ?,
                    started_at = NULL, scan_error = NULL WHERE id = 1""",
                 (now, now),
             )
-            return (*self._track_mdns_ips(db, observations, previous_devices, now), reconnected)
+            return (*self._track_mdns_ips(db, arp_observations, previous_devices, now), reconnected & arp_observations.keys())
 
     def _record_return(self, db, device, now, notify, detail=""):
         flag = device["notify_on_return"]

@@ -13,6 +13,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .investigation import Investigator
 from .mdns import DiscoveryError, discover
 from .presence import AuxiliaryPresence
+from .passive import PassiveDiscovery
 from .scanner import ScanError, scan
 from .store import Store, timestamp
 
@@ -90,6 +91,7 @@ class Monitor:
         self.auxiliary_presence = AuxiliaryPresence(config, self.store) if config.auxiliary_presence else None
         self.mdns_error = None
         self.investigator = None
+        self.passive = None
 
     def tick(self):
         scanned = self.store.claim_scan(self.clock(), self.config.interval)
@@ -106,11 +108,14 @@ class Monitor:
             else:
                 path = getattr(observations, "probe_path", None)
                 auxiliary = self.auxiliary_presence.confirm(observations, path, self.clock()) if path and self.auxiliary_presence else {}
+                neighbors, dhcp = self.passive.collect(path, observations, self.clock()) if path and self.passive else ({}, {})
                 ownership, ignored, new_macs, reconnected = self.store.complete_scan(
                     observations, self.clock(), self.notifications.enabled,
                     interval=self.config.interval, offline_after=self.config.offline_after, auxiliary=auxiliary,
+                    neighbors=neighbors, dhcp=dhcp,
                 )
-                LOGGER.info("スキャン完了: ARP %d 台、補助 %d 台", len(observations), len(auxiliary))
+                LOGGER.info("スキャン完了: ARP %d 台、TCP補助 %d 台、近隣 %d 台、DHCP %d 台",
+                            len(observations), len(auxiliary), len(neighbors), len(dhcp))
                 if self.config.mdns_enabled:
                     mdns_scan = (observations, ownership, ignored, new_macs | reconnected)
         notice = None
@@ -153,10 +158,11 @@ class Monitor:
                 Investigator(self.config, self.store, self.clock) if self.config.enhanced_discovery else nullcontext()
             )
             try:
-                with investigator as self.investigator:
+                with investigator as self.investigator, (PassiveDiscovery(self.config) if self.config.auxiliary_presence else nullcontext()) as self.passive:
                     while not stop.is_set():
                         if not self.tick():
                             stop.wait(2)
             finally:
                 self.investigator = None
+                self.passive = None
                 self.store.stop_monitor()
