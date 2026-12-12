@@ -4,6 +4,7 @@ import argparse
 import logging
 import sqlite3
 import sys
+from urllib.error import HTTPError
 
 from .config import Config, NotificationConfig
 from .store import Store
@@ -39,7 +40,12 @@ def main():
             if args.if_stale and not registry_due(path):
                 logging.info("IEEE メーカー情報は更新から7日未満のため取得を省略しました")
                 return 0
-            count = download_registry(path)
+            try:
+                count = download_registry(path)
+            except HTTPError as exc:
+                logging.error("IEEE 登録情報の取得失敗（HTTP %s） %s。既存データを保持します。", exc.code, exc.url)
+                exc.close()
+                return 1
             logging.info("IEEE メーカー情報を更新しました（%d 件）", count)
         elif args.command == "monitor":
             from .monitor import Monitor
