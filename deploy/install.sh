@@ -10,7 +10,7 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 prefix=/opt/home-lan-monitor
 settings=/etc/home-lan-monitor
 state=/var/lib/home-lan-monitor
-units=(home-lan-monitor.service home-lan-dashboard.service)
+units=(home-lan-monitor.service home-lan-dashboard.service home-lan-oui.timer home-lan-oui.service)
 
 if [[ $(/usr/bin/python3 -c 'import sys; print(int(sys.version_info >= (3, 11)))') != 1 ]]; then
     echo 'Python 3.11 以上が必要です。Raspberry Pi OS Bookworm 以降を使用してください。' >&2

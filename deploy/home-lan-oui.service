@@ -1,0 +1,27 @@
+[Unit]
+Description=Refresh local IEEE registries when due
+PartOf=home-lan-monitor.service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3min
+User=home-lan-scan
+Group=home-lan-scan
+SupplementaryGroups=home-lan-data
+WorkingDirectory=/opt/home-lan-monitor/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/home-lan-monitor/venv/bin/python -m lan_monitor --config /etc/home-lan-monitor/config.toml update-oui --if-stale
+UMask=0007
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/home-lan-monitor
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
