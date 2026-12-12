@@ -292,7 +292,9 @@ SSDP のマルチキャスト応答は同じスキャンの調査で再利用し
 
 ### IEEE の OUI データ
 
-既定では `arp-scan` に付属する IEEE OUI データと、利用可能なローカル MAC ベンダーファイルを使います。必要に応じて IEEE の MA-L・MA-M・MA-S の公開 CSV を取得し、最も長く一致するプレフィックスを優先できます。個別 MAC の外部照会は発生しません。更新は手動で、失敗時は以前のファイルと `arp-scan` のデータを引き続き使います。
+監視サービスの起動約15秒後と以降1日ごとに、home-lan-oui.timer が登録データの状態を確認します。未取得、読み込み不能、または更新から7日以上の場合、IEEE の MA-L・MA-M・MA-S の公開 CSV を取得します。個別の MAC は送信しません。失敗時は以前のファイルと arp-scan の情報を使い、翌日に再試行します。更新後は一覧を再読み込みしてください。
+
+確認には `systemctl list-timers home-lan-oui.timer` と `sudo journalctl -u home-lan-oui.service -n 10` を使います。次のコマンドでは経過日数に関係なく更新できます。
 
 ```bash
 cd /opt/home-lan-monitor/app
@@ -424,6 +426,7 @@ DB も更新前の内容に戻す必要がある場合は、現在の DB を先�
 ```bash
 sudo systemctl disable --now home-lan-monitor.service home-lan-dashboard.service
 sudo rm /etc/systemd/system/home-lan-monitor.service /etc/systemd/system/home-lan-dashboard.service
+sudo rm /etc/systemd/system/home-lan-oui.{timer,service}
 sudo systemctl daemon-reload
 sudo rm -rf /opt/home-lan-monitor
 ```

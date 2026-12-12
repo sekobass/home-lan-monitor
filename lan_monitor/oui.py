@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from functools import lru_cache
 from urllib.request import HTTPRedirectHandler, build_opener
 
@@ -39,6 +40,15 @@ def parse_registry(data, digits):
     return table
 
 
+def registry_due(path):
+    try:
+        stat = path.stat()
+        age = time.time() - stat.st_mtime
+    except FileNotFoundError:
+        return True
+    return not 0 <= age < 7 * 86400 or not _load(path, (stat.st_mtime_ns, stat.st_ctime_ns))
+
+
 def download_registry(path, opener=None):
     opener = opener or build_opener(NoRedirect())
     entries = {}
@@ -51,6 +61,8 @@ def download_registry(path, opener=None):
             os.fchmod(out.fileno(), 0o640)
             json.dump(entries, out, ensure_ascii=False, separators=(",", ":"))
             out.flush()
+            if out.tell() > MAX_REGISTRY_SIZE:
+                raise ValueError("IEEE cache too large")
             os.fsync(out.fileno())
             os.replace(out.name, path)
         finally:
@@ -79,7 +91,8 @@ def lookup(database, mac):
         return ""
     path = database.with_name("oui.json")
     try:
-        table = _load(path, path.stat().st_mtime_ns)
+        stat = path.stat()
+        table = _load(path, (stat.st_mtime_ns, stat.st_ctime_ns))
     except OSError:
         return ""
     compact = mac.replace(":", "").lower()

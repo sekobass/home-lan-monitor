@@ -1,0 +1,8 @@
+[Unit]
+Description=Check IEEE registry freshness daily
+PartOf=home-lan-monitor.service
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=1d
+AccuracySec=5s

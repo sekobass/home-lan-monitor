@@ -15,7 +15,10 @@ def main():
     parser.add_argument("command", choices=("init-db", "set-password", "monitor", "dashboard", "update-oui"))
     parser.add_argument("--group", help="set-password が作成する認証ファイルの読み取りグループ")
     parser.add_argument("--shared", action="store_true", help="init-db で DB ファイルをグループ書き込み可能にする")
+    parser.add_argument("--if-stale", action="store_true", help="OUI 更新から7日未満なら省略")
     args = parser.parse_args()
+    if args.if_stale and args.command != "update-oui":
+        parser.error("--if-stale は update-oui 専用です")
     if args.group is not None and args.command != "set-password":
         parser.error("--group は set-password 専用です")
     if args.shared and args.command != "init-db":
@@ -30,9 +33,13 @@ def main():
         elif args.command == "init-db":
             Store(config.database).initialize(shared=args.shared)
         elif args.command == "update-oui":
-            from .oui import download_registry
+            from .oui import download_registry, registry_due
 
-            count = download_registry(config.database.with_name("oui.json"))
+            path = config.database.with_name("oui.json")
+            if args.if_stale and not registry_due(path):
+                logging.info("IEEE メーカー情報は更新から7日未満のため取得を省略しました")
+                return 0
+            count = download_registry(path)
             logging.info("IEEE メーカー情報を更新しました（%d 件）", count)
         elif args.command == "monitor":
             from .monitor import Monitor
