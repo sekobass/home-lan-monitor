@@ -193,5 +193,7 @@ class PassiveDiscovery:
         with self.lock:
             dhcp = {mac: (seen, name) for mac, (seen, name) in self.pending.items()
                     if 0 <= now - seen <= DHCP_TTL}
-            self.pending.clear()
+            # Packets may arrive after the tick timestamp but before this lock.
+            # Preserve them for the next completed scan instead of losing them.
+            self.pending = {mac: record for mac, record in self.pending.items() if record[0] > now}
         return found, dhcp
