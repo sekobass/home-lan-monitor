@@ -50,7 +50,13 @@ def registry_due(path):
 
 
 def download_registry(path, opener=None):
-    opener = opener or build_opener(NoRedirect())
+    if opener is None:
+        opener = build_opener(NoRedirect())
+        # IEEE can reject the default Python-urllib user agent with HTTP 418.
+        opener.addheaders = [
+            ("User-Agent", "Home-LAN-Monitor/1.0 (+https://github.com/sekobass/home-lan-monitor)"),
+            ("Accept", "text/csv, */*;q=0.1"),
+        ]
     entries = {}
     for digits, url in IEEE_SOURCES.items():
         with opener.open(url, timeout=15) as response:
