@@ -177,3 +177,68 @@ class ApWebTest(unittest.TestCase):
         response = self.client.get("/wifi", base_url=self.base,
                                    environ_overrides={"REMOTE_ADDR": "203.0.113.1"})
         self.assertEqual(response.status_code, 403)
+
+    def test_optional_name_uses_discovered_name_and_unknown_fallback(self):
+        from .test_monitor import observed
+        from lan_monitor.store import timestamp
+        from lan_monitor.mdns import Profile
+        from lan_monitor.reported_names import ReportedName
+        now = timestamp()
+        self.store.begin_monitor(now, True)
+        self.store.complete_scan(observed(MAC, OTHER), now, True)
+        self.store.save_device(MAC, "リビングの端末", "", "", "")
+        self.assertEqual(self.post("/ap-access/request", mac=MAC, desired="1").status_code, 303)
+        self.assertEqual(self.rows("ap_requests")[0]["name"], "リビングの端末")
+        self.post("/ap-access/cancel")
+        self.store.save_mdns_profiles({
+            OTHER: Profile(
+                {"192.168.3.2": ("test.local",)}, ("test.local",), ("_airplay._tcp",),
+                "iPad", "Apple", "不明", "タブレット", "中", ("テスト",),
+                ReportedName("家族のiPad", "サービスインスタンス名（_airplay._tcp）", 2),
+            )
+        }, now)
+        response = self.post("/ap-access/request", mac=OTHER, desired="1", view="mobile", name="")
+        self.assertEqual((response.status_code, response.location), (303, "/wifi"))
+        self.assertEqual(self.rows("ap_requests")[1]["name"], "家族のiPad")
+        self.post("/ap-access/cancel")
+        unknown = "02:00:00:00:16:03"
+        self.post("/ap-access/request", mac=unknown, desired="1", view="mobile")
+        self.assertEqual(self.rows("ap_requests")[2]["name"], "名称不明 (" + unknown.upper() + ")")
+        self.assertEqual(len(self.rows("ap_jobs")), 3)
+
+    def test_blank_name_preserves_existing_ap_label_and_manual_override(self):
+        from lan_monitor.ap_access import ApAccess
+        ApAccess(self.store, tuple(AP_MODELS)).set_request(MAC, "既存の名称", 1, 1)
+        self.post("/ap-access/request", mac=MAC, desired="1", name="   ")
+        self.assertEqual(self.rows("ap_requests")[0]["name"], "既存の名称")
+        self.post("/ap-access/cancel")
+        self.post("/ap-access/request", mac=MAC, desired="1", name="新しい名称")
+        self.assertEqual(self.rows("ap_requests")[0]["name"], "新しい名称")
+        self.post("/ap-access/cancel")
+        signed = self.preview(mac=MAC, desired="0")
+        self.post("/ap-access/delete", confirmation=signed)
+        self.assertEqual(self.rows("ap_requests")[0]["name"], "新しい名称")
+
+    def test_recent_authentication_candidates_require_explicit_registration(self):
+        from lan_monitor.store import timestamp
+        now = timestamp()
+        worker = Jobs(self.store, tuple(AP_MODELS))
+        ips = tuple(AP_MODELS)
+        worker.snapshot(ips[0], [OTHER])
+        worker.snapshot(ips[1], [OTHER])
+        with self.store.connection(write=True) as db:
+            for mac, received in ((MAC, now), (OTHER, now), ("02:00:00:00:16:03", now - 90000)):
+                db.execute("INSERT INTO ap_events(received_at,source_ip,ap_mac,category,kind,station_mac,interface,message) VALUES(?,?,?,?,?,?,?,?)",
+                           (received, ips[0], "c4:3c:ea:e6:c8:40", "AUTH", "authenticated", mac, "wlan1", "test"))
+        for path in ("/wifi", "/ap-access"):
+            response = self.client.get(path, base_url=self.base, environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+            self.assertEqual(response.status_code, 200)
+            body = response.get_data(as_text=True)
+            self.assertIn("未登録の接続履歴", body)
+            self.assertIn('name="mac" value="' + MAC + '"', body)
+            self.assertNotIn('name="mac" value="' + OTHER + '"', body)
+            self.assertNotIn('name="mac" value="02:00:00:00:16:03"', body)
+        self.assertEqual(self.rows("ap_requests"), [])
+        self.assertEqual(self.rows("ap_jobs"), [])
+        self.post("/ap-access/request", mac=MAC, desired="1", view="mobile")
+        self.assertEqual(self.rows("ap_jobs")[0]["mac"], MAC)
