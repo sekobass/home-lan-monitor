@@ -18,6 +18,7 @@ from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
 from .ap_access import ApAccess, normalize_mac
+from .ap_filter import MINUTES
 from .buffalo import Jobs, AP_MODELS, PROTECTED
 from .auth import Auth
 from .investigation import PROTOCOL_LABELS, PROTOCOL_STATES, SOURCE_LABELS, STATE_HELP, STATE_LABELS, combined_information
@@ -360,12 +361,14 @@ def create_app(config, auth=None):
             if row is not None:
                 prefill_name = row["name"] or prefill_mac
         jobs, snapshots = ap_jobs.view()
+        filter_states, filter_window, _ = ap_jobs.filter_view()
         diff = None
         if set(snapshots) == set(AP_MODELS):
             a, b = (snapshots[ip][1] for ip in AP_MODELS)
             diff = (sorted(a - b), sorted(b - a))
         return render_template("ap_access.html", sources=ap_access.sources,
                                jobs=jobs, snapshots=snapshots, diff=diff,
+                               filter_states=filter_states, filter_window=filter_window,
                                automation_supported=set(config.ap_sources) == set(AP_MODELS),
                                requests=items, confirmations=confirmations,
                                events=ap_access.recent(timestamp()), prefill_mac=prefill_mac,
@@ -447,6 +450,39 @@ def create_app(config, auth=None):
                 if row["desired"] == 0:
                     return ap_delete_preview(mac, row["name"])
                 ap_jobs.enqueue(mac, expected_desired=1)
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            ap_queued()
+        return redirect(url_for("ap_management"), code=303)
+
+    @app.post("/ap-access/filter")
+    def ap_filter():
+        if set(config.ap_sources) != set(AP_MODELS):
+            abort(400)
+        signer = URLSafeTimedSerializer(app.secret_key, salt="ap-filter-v1")
+        try:
+            if "confirmation" in request.form:
+                try:
+                    data = signer.loads(request.form["confirmation"], max_age=300)
+                except BadSignature:
+                    raise ValueError("解除確認の有効期限切れまたは不正な内容です") from None
+                if data["csrf"] != session["_csrf"]:
+                    abort(400)
+                ap_jobs.enqueue_filter(0, data["minutes"], expected_last=data["last"])
+            elif request.form.get("action") == "enable":
+                ap_jobs.enqueue_filter(1)
+            elif request.form.get("action") == "disable":
+                minutes = int(request.form.get("minutes", ""))
+                if minutes not in MINUTES:
+                    raise ValueError("復旧時間を指定してください")
+                _, window, last = ap_jobs.filter_view()
+                if window:
+                    raise ValueError("先に両APの制限を有効化してください")
+                confirmation = signer.dumps({"csrf": session["_csrf"], "minutes": minutes, "last": last})
+                return render_template("ap_filter_confirm.html", minutes=minutes, confirmation=confirmation)
+            else:
+                raise ValueError("制限操作が無効です")
         except ValueError as exc:
             flash(str(exc), "error")
         else:
