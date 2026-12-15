@@ -15,6 +15,7 @@
       {% if session.get('authenticated') %}
       <nav aria-label="管理画面">
         <a href="{{ url_for('dashboard') }}"{% if request.endpoint == 'dashboard' %} aria-current="page"{% endif %}>ダッシュボード</a>
+        <a href="{{ url_for('ap_management') }}"{% if request.endpoint == 'ap_management' %} aria-current="page"{% endif %}>AP接続管理</a>
         <a href="{{ url_for('history') }}"{% if request.endpoint == 'history' %} aria-current="page"{% endif %}>検出履歴</a>
       </nav>
       <form method="post" action="{{ url_for('logout') }}" class="logout">
