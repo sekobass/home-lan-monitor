@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from .ap_access import normalize_mac
-from .ap_filter import SCHEMA as FILTER_SCHEMA, FilterJobs, read_filter, filter_payload
+from .ap_filter import SCHEMA as FILTER_SCHEMA, FilterJobs, read_filter, filter_payload, ApError
 
 AP_MODELS = {"192.168.3.16": "WSR-1166DHPL2", "192.168.3.17": "WSR-1166DHPL"}
 PROTECTED = frozenset(("c4:3c:ea:e6:c8:40", "58:27:8c:28:d5:18",
@@ -36,10 +36,6 @@ CREATE TABLE IF NOT EXISTS ap_job_backups (
  checked_at INTEGER NOT NULL, macs TEXT NOT NULL, PRIMARY KEY(job_id,source_ip)
 );
 """ + FILTER_SCHEMA
-class ApError(Exception):
-    pass
-
-
 class Form(HTMLParser):
     def __init__(self, text):
         super().__init__()
