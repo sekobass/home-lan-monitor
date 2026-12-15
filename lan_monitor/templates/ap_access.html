@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}AP接続管理 | 自宅LAN監視{% endblock %}
+{% block content %}
+<h1>AP接続管理</h1>
+<p>LANモニターの承認とBUFFALOの接続許可は別です。ここでは登録・削除の希望と、管理画面で実際に確認した状態を管理します。APへの設定書き込みは行いません。</p>
+{% if not sources %}<p class="flash info">設定ファイルの [ap] sources に受信対象APを指定してください。</p>{% endif %}
+<section class="panel">
+  <h2>MACアドレスの手動登録・削除申請</h2>
+  <form method="post" action="{{ url_for('ap_request') }}" class="filters">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>MACアドレス<input name="mac" required maxlength="17" placeholder="00:11:22:33:44:55" value="{{ prefill_mac }}"></label>
+    <label>機器名<input name="name" required maxlength="100" value="{{ prefill_name }}"></label>
+    <label>希望状態<select name="desired"><option value="1">両APに登録</option><option value="0">両APから削除</option></select></label>
+    <button class="button primary" type="submit">申請を保存</button>
+  </form>
+</section>
+<section class="panel">
+  <h2>AP別の反映確認</h2>
+  <p>APのMACリストを確認してから、実際の登録有無を記録してください。確認記録は自動同期の結果ではありません。</p>
+  {% for item in requests %}
+  <div class="section-heading"><h3>{{ item.name }} <span class="mono">{{ item.mac }}</span></h3>
+    <span class="badge neutral">{{ '登録希望' if item.desired else '削除希望' }}</span></div>
+  <p class="sub">希望更新 {{ item.changed_at|datetime }} JST</p>
+  {% for source in sources %}
+    {% set checked = confirmations.get((item.mac, source)) %}
+    <form method="post" action="{{ url_for('ap_confirm') }}" class="actions">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <input type="hidden" name="mac" value="{{ item.mac }}">
+      <input type="hidden" name="source" value="{{ source }}">
+      <strong>{{ source }}</strong>
+      {% if checked %}
+      <span class="badge {{ 'good' if checked.present == item.desired else 'warn' }}">{{ '反映確認済み' if checked.present == item.desired else '希望と不一致' }}</span>
+      <span class="sub">{{ '登録あり' if checked.present else '登録なし' }} / {{ checked.checked_at|datetime }} JST</span>
+      {% else %}<span class="badge warn">未確認</span>{% endif %}
+      <button type="submit" name="present" value="1" class="button">登録ありと確認</button>
+      <button type="submit" name="present" value="0" class="button">登録なしと確認</button>
+    </form>
+  {% endfor %}
+  {% else %}<p>申請はありません。</p>{% endfor %}
+</section>
+<section class="panel">
+  <h2>APログ（最新100件）</h2>
+  <p>UDP受信記録です。欠落・順序逆転があり得るため、未登録端末の検知や接続許可の判定には使いません。</p>
+  {% for event in events %}
+  <div><span class="sub">{{ event.received_at|datetime }} JST / {{ event.source_ip }} / {{ event.category }}</span>
+    <p class="mono">{{ event.message }}</p></div>
+  {% else %}<p>受信記録がありません。受信サービスとAP転送設定を確認してください。</p>{% endfor %}
+</section>
+{% endblock %}
