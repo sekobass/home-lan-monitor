@@ -10,7 +10,7 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 prefix=/opt/home-lan-monitor
 settings=/etc/home-lan-monitor
 state=/var/lib/home-lan-monitor
-units=(home-lan-monitor.service home-lan-dashboard.service home-lan-oui.timer home-lan-oui.service home-lan-syslog.service)
+units=(home-lan-monitor.service home-lan-dashboard.service home-lan-oui.timer home-lan-oui.service home-lan-syslog.service home-lan-ap.service)
 
 if [[ $(/usr/bin/python3 -c 'import sys; print(int(sys.version_info >= (3, 11)))') != 1 ]]; then
     echo 'Python 3.11 以上が必要です。Raspberry Pi OS Bookworm 以降を使用してください。' >&2
@@ -28,7 +28,7 @@ if [[ -n "$busy_units" ]]; then
     exit 1
 fi
 config="$settings/config.toml"
-for file in "$config" "$settings/ntfy.env" "$settings/auth.json"; do
+for file in "$config" "$settings/ntfy.env" "$settings/auth.json" "$settings/buffalo.env"; do
     if [[ -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
         echo "$file に通常のファイルを配置してください。" >&2
         exit 1
@@ -78,10 +78,10 @@ if [[ "$mdns_enabled" == 1 ]]; then
     fi
 fi
 
-for group in home-lan-scan home-lan-web home-lan-data; do
+for group in home-lan-scan home-lan-web home-lan-ap home-lan-data; do
     getent group "$group" >/dev/null || groupadd --system "$group"
 done
-for account in home-lan-scan home-lan-web; do
+for account in home-lan-scan home-lan-web home-lan-ap; do
     if ! id "$account" >/dev/null 2>&1; then
         useradd --system --gid "$account" --no-create-home --shell /usr/sbin/nologin "$account"
     elif [[ $(id -g "$account") != "$(getent group "$account" | cut -d: -f3)" || $(id -u "$account") == 0 ]]; then
@@ -105,6 +105,7 @@ configure_file() {
 }
 configure_file "$settings/config.toml" home-lan-data 0640 "$repo/config.example.toml"
 configure_file "$settings/ntfy.env" root 0600 "$repo/deploy/ntfy.env.example"
+configure_file "$settings/buffalo.env" root 0600 "$repo/deploy/buffalo.env.example"
 configure_file "$settings/auth.json" home-lan-web 0640
 install -m 0644 "$repo"/lan_monitor/*.py "$prefix/app/lan_monitor/"
 install -m 0644 "$repo"/lan_monitor/templates/*.html "$prefix/app/lan_monitor/templates/"
@@ -125,6 +126,7 @@ install -m 0644 "$repo"/lan_monitor/static/* "$prefix/app/lan_monitor/static/"
     }
     init_db home-lan-web --shared
     init_db home-lan-scan
+    init_db home-lan-ap
 )
 for unit in "${units[@]}"; do
     install -m 0644 "$repo/deploy/$unit" "/etc/systemd/system/$unit"
