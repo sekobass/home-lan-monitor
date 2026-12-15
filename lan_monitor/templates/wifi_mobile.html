@@ -62,6 +62,19 @@
     </form>
     <p class="sub">登録リストは保持します。設定変更時にWi-Fiが一時切断される場合があります。復旧にはPiの稼働が必要です。</p>
   </section>
+  <section class="panel wifi-panel">
+    <h2>MACアドレス登録</h2>
+    <form method="post" action="{{ url_for('ap_request') }}" class="wifi-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <input type="hidden" name="view" value="mobile">
+      <input type="hidden" name="desired" value="1">
+      <label>MACアドレス<input name="mac" required maxlength="17" placeholder="00:11:22:33:44:55" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+      <label>機器名（任意）<input name="name" maxlength="100" placeholder="空欄なら自動取得"></label>
+      <button type="submit" class="button primary wifi-action" {{ 'disabled' if active or not supported else '' }}>両APに登録</button>
+    </form>
+    <p class="sub">名称が特定できない場合も登録できます。APへの許可登録であり、LAN台帳の承認とは別です。</p>
+  </section>
+  {% if supported %}{% set mobile = true %}{% include "ap_candidates.html" %}{% endif %}
   <section class="panel wifi-panel" aria-live="polite">
     <h2>操作結果</h2>
     {% if active or latest %}
