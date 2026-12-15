@@ -43,14 +43,48 @@ function MacDelete(index) {{
 """
 
 
+def filter_page(enabled=True):
+    checked = " checked" if enabled else ""
+    return f"""
+<script>
+var KidsTimerEnable = '0';
+function setMACEnable(item,item_5g) {{
+ YAHOO.util.Connect.asyncRequest('POST','mac.html',oCallback);
+}}
+function Apply() {{ document.forms[0].submit(); }}
+</script>
+<form method="POST" action="mac.html">
+<input type="checkbox" id="mac_enable_tmp"{checked}>
+<input type="checkbox" id="mac_enable_tmp_5g"{checked}>
+<input type="hidden" name="WIFIMACFilterEnable" value="0">
+<input type="hidden" name="WIFIMACFilterEnable_5g" value="0">
+<input type="hidden" name="nosave_session_num" value="123">
+</form>
+"""
+
+
 class FakeAp:
     def __init__(self, macs, fail=False):
         self.macs = list(macs)
         self.fail = fail
         self.writes = 0
+        self.enabled = True
+        self.filter_writes = 0
 
     def page(self):
         return page(self.macs)
+
+    def filter_page(self):
+        return filter_page(self.enabled)
+
+    def change_filter(self, text, enabled):
+        from lan_monitor.ap_filter import filter_payload
+        filter_payload(text, enabled)
+        self.filter_writes += 1
+        if self.fail:
+            raise ApError("管理画面復帰・認証確認失敗")
+        self.enabled = enabled
+        return self.filter_page(), list(self.macs)
 
     def change(self, text, mac, desired):
         payload(text, mac, desired)
