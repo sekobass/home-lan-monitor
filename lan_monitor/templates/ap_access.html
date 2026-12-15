@@ -17,11 +17,40 @@
 </section>
 {% if automation_supported %}
 <section class="panel">
+  <h2>MACアクセス制限管理</h2>
+  <p>登録リストは保持します。解除中もWi-Fiパスワード認証は必要です。表示は実機の最終取得結果です。</p>
+  {% for source in sources %}
+    {% set f = filter_states.get(source) %}
+    <p><strong>{{ source }}</strong>
+    {% if f %}
+      <span class="badge {{ 'good' if f.band24 else 'warn' }}">2.4GHz {{ '有効' if f.band24 else '解除' }}</span>
+      <span class="badge {{ 'good' if f.band5 else 'warn' }}">5GHz {{ '有効' if f.band5 else '解除' }}</span>
+      <span class="sub">{{ f.checked_at|datetime }} JST</span>
+    {% else %}<span class="badge warn">未取得・確認不能</span>{% endif %}</p>
+  {% endfor %}
+  {% if filter_window %}
+    {% if filter_window.state == 'failed' %}<p class="flash error">復旧結果に異常があります。実機確認・手動有効化が必要です。</p>
+    {% elif filter_window.state == 'restoring' %}<p class="flash info">自動復旧処理中</p>
+    {% elif filter_window.deadline %}<p class="flash info">自動復旧予定：{{ filter_window.deadline|datetime }} JST（実行中のAP操作終了後に開始）</p>
+    {% else %}<p class="flash info">手動復旧モード：有効化するまで解除状態が継続します。</p>{% endif %}
+  {% endif %}
+  <form method="post" action="{{ url_for('ap_filter') }}" class="filters">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>解除時間<select name="minutes"><option value="5">5分</option><option value="10" selected>10分</option><option value="30">30分</option><option value="60">60分</option><option value="0">手動復旧</option></select></label>
+    <button class="button danger" name="action" value="disable" type="submit" {{ 'disabled' if filter_window else '' }}>全APのアクセス制限を解除</button>
+  </form>
+  <form method="post" action="{{ url_for('ap_filter') }}" class="actions">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <button class="button primary" name="action" value="enable" type="submit">全APのアクセス制限を有効化</button>
+  </form>
+  <p class="sub">タイマーは解除処理開始時に設定します。Pi停止中は復旧できません。無線接続が一時切断されることがあります。下の一覧取得で状態を更新してください。</p>
+</section>
+<section class="panel">
   <h2>実機一覧・差分確認</h2>
   <p>最新の取得結果です。現在の状態を保証するものではありません。更新に時間がかかるため画面を再読み込みしてください。</p>
   <form method="post" action="{{ url_for('ap_apply') }}" class="actions">
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-    <button name="action" value="refresh" type="submit" class="button">両APの登録一覧を取得（変更なし）</button>
+    <button name="action" value="refresh" type="submit" class="button">両APの登録一覧・制限状態を取得（変更なし）</button>
   </form>
   {% for source in sources %}
     {% set snap = snapshots.get(source) %}
@@ -45,7 +74,7 @@
   {% for job in jobs %}
     <div><strong>#{{ job.id }} {{ {'queued':'待機中','running':'実行中','done':'確認完了','failed':'要確認','cancelled':'取消'}.get(job.state,job.state) }}</strong>
       <span class="sub">{{ job.created_at|datetime }} JST</span>
-      <p>{{ job.mac or '一覧取得' }} {{ ('登録' if job.desired else '削除') if job.mac else '' }} {{ job.detail }}</p>
+      <p>{{ job.mac or ('一覧取得' if job.desired is none else ('制限有効化' if job.desired else '制限解除')) }} {{ ('登録' if job.desired else '削除') if job.mac else '' }} {{ job.detail }}</p>
     </div>
   {% else %}<p>操作履歴はありません。</p>{% endfor %}
 </section>
