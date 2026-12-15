@@ -219,7 +219,7 @@ class ApWebTest(unittest.TestCase):
         self.post("/ap-access/delete", confirmation=signed)
         self.assertEqual(self.rows("ap_requests")[0]["name"], "新しい名称")
 
-    def test_recent_authentication_candidates_require_explicit_registration(self):
+    def test_release_authentication_candidates_require_explicit_registration(self):
         from lan_monitor.store import timestamp
         now = timestamp()
         worker = Jobs(self.store, tuple(AP_MODELS))
@@ -227,6 +227,7 @@ class ApWebTest(unittest.TestCase):
         worker.snapshot(ips[0], [OTHER])
         worker.snapshot(ips[1], [OTHER])
         with self.store.connection(write=True) as db:
+            db.execute("INSERT INTO ap_release_periods(id,started_at) VALUES(1,?)", (now - 100,))
             for mac, received in ((MAC, now), (OTHER, now), ("02:00:00:00:16:03", now - 90000)):
                 db.execute("INSERT INTO ap_events(received_at,source_ip,ap_mac,category,kind,station_mac,interface,message) VALUES(?,?,?,?,?,?,?,?)",
                            (received, ips[0], "c4:3c:ea:e6:c8:40", "AUTH", "authenticated", mac, "wlan1", "test"))
@@ -234,7 +235,7 @@ class ApWebTest(unittest.TestCase):
             response = self.client.get(path, base_url=self.base, environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
             self.assertEqual(response.status_code, 200)
             body = response.get_data(as_text=True)
-            self.assertIn("未登録の接続履歴", body)
+            self.assertIn("制限解除期間の未登録機器", body)
             self.assertIn('name="mac" value="' + MAC + '"', body)
             self.assertNotIn('name="mac" value="' + OTHER + '"', body)
             self.assertNotIn('name="mac" value="02:00:00:00:16:03"', body)
@@ -242,3 +243,71 @@ class ApWebTest(unittest.TestCase):
         self.assertEqual(self.rows("ap_jobs"), [])
         self.post("/ap-access/request", mac=MAC, desired="1", view="mobile")
         self.assertEqual(self.rows("ap_jobs")[0]["mac"], MAC)
+
+    def test_candidate_dismissal_is_confirmed_persistent_and_non_destructive(self):
+        from lan_monitor.store import timestamp
+        now = timestamp()
+        worker = Jobs(self.store, tuple(AP_MODELS))
+        ips = tuple(AP_MODELS)
+        for ip in ips:
+            worker.snapshot(ip, [OTHER])
+        def auth(db, when):
+            db.execute("INSERT INTO ap_events(received_at,source_ip,ap_mac,category,kind,station_mac,interface,message) VALUES(?,?,?,?,?,?,?,?)",
+                       (when, ips[0], "c4:3c:ea:e6:c8:40", "AUTH", "authenticated", MAC, "wlan1", "test"))
+        with self.store.connection(write=True) as db:
+            db.execute("INSERT INTO ap_release_periods(id,started_at) VALUES(1,?)", (now-100000,))
+            auth(db, now-90000)
+        def mobile_page():
+            return self.client.get("/wifi", base_url=self.base, environ_overrides={"REMOTE_ADDR": "192.168.3.100"}).get_data(as_text=True)
+        self.assertIn('name="mac" value="' + MAC + '"', mobile_page())
+        preview = self.post("/ap-access/candidate-dismiss", mac=MAC, view="mobile")
+        self.assertEqual(preview.status_code, 200)
+        signed = html.unescape(re.search(r'name="confirmation" value="([^"]+)"', preview.get_data(as_text=True))[1])
+        self.assertIn('name="mac" value="' + MAC + '"', mobile_page())
+        self.post("/ap-access/candidate-dismiss", confirmation=signed+"x", view="mobile")
+        self.assertIn('name="mac" value="' + MAC + '"', mobile_page())
+        result = self.post("/ap-access/candidate-dismiss", confirmation=signed, view="mobile")
+        self.assertEqual((result.status_code, result.location), (303, "/wifi"))
+        with self.store.connection(write=True) as db:
+            auth(db, now)
+            db.execute("UPDATE ap_release_periods SET ended_at=? WHERE id=1", (now,))
+        self.assertNotIn('name="mac" value="' + MAC + '"', mobile_page())
+        self.assertEqual(len(self.rows("ap_events")), 2)
+        self.assertEqual(self.rows("ap_jobs"), [])
+        self.assertEqual(self.rows("ap_requests"), [])
+        with self.store.connection(write=True) as db:
+            auth(db, now+1)  # after restoration: not captured
+            db.execute("INSERT INTO ap_release_periods(id,started_at) VALUES(2,?)", (now+2,))
+            auth(db, now+3)
+            db.execute("UPDATE ap_release_periods SET ended_at=? WHERE id=2", (now+4,))
+            db.execute("DELETE FROM ap_events")  # source retention expiry
+        self.assertIn('name="mac" value="' + MAC + '"', mobile_page())
+        self.post("/ap-access/candidate-dismiss", confirmation=signed, view="mobile")
+        self.assertIn('name="mac" value="' + MAC + '"', mobile_page())
+
+    def test_migrate_existing_open_release_and_close_after_restore(self):
+        from lan_monitor.store import timestamp
+        from lan_monitor.ap_access import migrate_release_history
+        from .test_buffalo import FakeAp
+        now = timestamp()
+        ips = tuple(AP_MODELS)
+        worker = Jobs(self.store, ips)
+        worker.enqueue_filter(0, 0, expected_last=0)
+        job = worker.claim()
+        with self.store.connection(write=True) as db:
+            db.execute("DELETE FROM ap_release_migration")
+            db.execute("INSERT INTO ap_filter_window VALUES(1,NULL,'active')")
+            for ip in ips:
+                db.execute("INSERT INTO ap_job_backups VALUES(?,?,?,?)", (job["id"], ip, now-100, '["02:00:00:00:16:02"]'))
+            db.execute("UPDATE ap_jobs SET state='done',finished_at=? WHERE id=?", (now-30,job["id"]))
+            db.execute("INSERT INTO ap_events(received_at,source_ip,ap_mac,category,kind,station_mac,interface,message) VALUES(?,?,?,?,?,?,?,?)",
+                       (now-20, ips[0], "c4:3c:ea:e6:c8:40", "AUTH", "authenticated", MAC, "wlan1", "test"))
+            migrate_release_history(db)
+        self.assertEqual(self.rows("ap_release_periods")[0]["estimated"], 1)
+        self.assertIsNone(self.rows("ap_release_periods")[0]["ended_at"])
+        self.assertEqual(self.rows("ap_release_candidates")[0]["mac"], MAC)
+        worker.enqueue_filter(1)
+        worker.run(worker.claim(), {ip: FakeAp([OTHER]) for ip in ips})
+        self.assertIsNotNone(self.rows("ap_release_periods")[0]["ended_at"])
+        self.store.initialize()
+        self.assertEqual(len(self.rows("ap_release_candidates")), 1)
