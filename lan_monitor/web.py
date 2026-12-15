@@ -222,7 +222,7 @@ def create_app(config, auth=None):
         if request.endpoint in (None, "static"):
             return
         if request.endpoint != "login" and not session.get("authenticated"):
-            mobile = request.endpoint in {"wifi_mobile", "wifi_refresh"} or (request.endpoint == "ap_filter" and request.form.get("view") == "mobile")
+            mobile = request.endpoint in {"wifi_mobile", "wifi_refresh"} or (request.endpoint in {"ap_filter", "ap_request"} and request.form.get("view") == "mobile")
             return redirect(url_for("login", **({"view": "mobile"} if mobile else {})), code=303)
         if request.method == "POST":
             submitted = request.form.get("_csrf", "")
@@ -352,6 +352,50 @@ def create_app(config, auth=None):
                 labels[mac] = label
         return combined, labels, details
 
+    def ap_name(mac, supplied=""):
+        """Resolve an optional label from existing discovery data, never authorize automatically."""
+        mac = normalize_mac(mac)
+        name = supplied.strip()
+        if name:
+            if len(name) > 100:
+                raise ValueError("機器名は100文字以内で指定してください")
+            return name
+        row = store.device(mac)
+        with store.connection() as db:
+            prior = db.execute("SELECT name FROM ap_requests WHERE mac=?", (mac,)).fetchone()
+        reported = store.reported_name(mac)
+        profile = store.mdns_profile(mac) or {}
+        _, evidence = store.investigation_data(mac)
+        identity, label, _, _ = combined_information(profile, reported, evidence.get(mac, ()), row["vendor"] if row else None)
+        fallback = "名称不明 (" + mac.upper() + ")"
+        values = [row["name"] if row else None, prior["name"] if prior else None,
+                  label["name"] if label else None, identity.get("name"), identity.get("model")]
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            value = " ".join(value.split())
+            if value and value not in (UNKNOWN, "名称未設定", fallback, mac, mac.upper()) and not value.startswith("名称不明 ("):
+                return value[:100]
+        return fallback
+
+    def ap_candidates(snapshots):
+        # Historical successful authentications, not live station membership.
+        if set(snapshots) != set(AP_MODELS):
+            return []
+        now = timestamp()
+        candidates = []
+        for mac, event in sorted(ap_access.latest(now).items(),
+                                 key=lambda item: item[1]["received_at"], reverse=True):
+            if event["received_at"] < now - 86400 or mac in PROTECTED:
+                continue
+            missing = [ip for ip in AP_MODELS if mac not in snapshots[ip][1]]
+            if missing:
+                candidates.append(dict(mac=mac, name=ap_name(mac), missing=missing,
+                                       source=event["source_ip"], received_at=event["received_at"]))
+                if len(candidates) >= 30:
+                    break
+        return candidates
+
     @app.get("/wifi")
     def wifi_mobile():
         jobs, snapshots = ap_jobs.view()
@@ -364,6 +408,7 @@ def create_app(config, auth=None):
         return render_template("wifi_mobile.html", sources=tuple(AP_MODELS), snapshots=snapshots,
                                filter_states=filter_states, filter_window=filter_window,
                                active=active, latest=jobs[0] if jobs else None,
+                               candidates=ap_candidates(snapshots), candidates_known=set(snapshots) == set(AP_MODELS),
                                refresh_delay=delay, supported=set(config.ap_sources) == set(AP_MODELS))
 
     @app.post("/wifi/refresh")
@@ -386,9 +431,9 @@ def create_app(config, auth=None):
                 prefill_mac = normalize_mac(prefill_mac)
             except ValueError:
                 abort(400)
-            row = store.device(prefill_mac)
-            if row is not None:
-                prefill_name = row["name"] or prefill_mac
+            prefill_name = ap_name(prefill_mac)
+            if prefill_name.startswith("名称不明 ("):
+                prefill_name = ""
         jobs, snapshots = ap_jobs.view()
         filter_states, filter_window, _ = ap_jobs.filter_view()
         diff = None
@@ -423,12 +468,16 @@ def create_app(config, auth=None):
 
     @app.post("/ap-access/request")
     def ap_request():
+        mobile = request.form.get("view") == "mobile"
+        destination = "wifi_mobile" if mobile else "ap_management"
         try:
             desired = request.form.get("desired")
             if desired not in {"0", "1"}:
                 raise ValueError("操作が無効です")
-            mac = request.form.get("mac", "")
-            name = request.form.get("name", "")
+            mac = normalize_mac(request.form.get("mac", ""))
+            if mobile and (desired != "1" or set(config.ap_sources) != set(AP_MODELS)):
+                raise ValueError("iPhone画面では両APへの登録のみ実行できます")
+            name = ap_name(mac, request.form.get("name", ""))
             if set(config.ap_sources) == set(AP_MODELS):
                 if desired == "0":
                     return ap_delete_preview(mac, name)
@@ -439,7 +488,7 @@ def create_app(config, auth=None):
                 flash("希望状態を保存しました。APの設定は変更していません。", "success")
         except ValueError as exc:
             flash(str(exc), "error")
-        return redirect(url_for("ap_management"), code=303)
+        return redirect(url_for(destination), code=303)
 
     @app.post("/ap-access/delete")
     def ap_delete():
