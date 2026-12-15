@@ -222,7 +222,7 @@ def create_app(config, auth=None):
         if request.endpoint in (None, "static"):
             return
         if request.endpoint != "login" and not session.get("authenticated"):
-            mobile = request.endpoint in {"wifi_mobile", "wifi_refresh"} or (request.endpoint in {"ap_filter", "ap_request"} and request.form.get("view") == "mobile")
+            mobile = request.endpoint in {"wifi_mobile", "wifi_refresh"} or (request.endpoint in {"ap_filter", "ap_request", "ap_candidate_dismiss"} and request.form.get("view") == "mobile")
             return redirect(url_for("login", **({"view": "mobile"} if mobile else {})), code=303)
         if request.method == "POST":
             submitted = request.form.get("_csrf", "")
@@ -379,22 +379,57 @@ def create_app(config, auth=None):
         return fallback
 
     def ap_candidates(snapshots):
-        # Historical successful authentications, not live station membership.
+        # Persistent release-window history, not live station membership.
+        rows, periods = ap_access.release_candidates()
         if set(snapshots) != set(AP_MODELS):
-            return []
-        now = timestamp()
-        candidates = []
-        for mac, event in sorted(ap_access.latest(now).items(),
-                                 key=lambda item: item[1]["received_at"], reverse=True):
-            if event["received_at"] < now - 86400 or mac in PROTECTED:
+            return [], periods
+        candidates = {}
+        for event in rows:
+            mac = event["mac"]
+            if mac in PROTECTED:
                 continue
             missing = [ip for ip in AP_MODELS if mac not in snapshots[ip][1]]
-            if missing:
-                candidates.append(dict(mac=mac, name=ap_name(mac), missing=missing,
-                                       source=event["source_ip"], received_at=event["received_at"]))
-                if len(candidates) >= 30:
-                    break
-        return candidates
+            if not missing:
+                continue
+            if mac in candidates:
+                candidates[mac]["period_id"] = max(candidates[mac]["period_id"], event["period_id"])
+                continue
+            candidates[mac] = dict(mac=mac, name=ap_name(mac), missing=missing,
+                                   source=event["source_ip"], received_at=event["received_at"],
+                                   first_seen=event["first_seen"], started_at=event["started_at"],
+                                   ended_at=event["ended_at"], estimated=event["estimated"],
+                                   period_id=event["period_id"])
+        return list(candidates.values()), periods
+
+    @app.post("/ap-access/candidate-dismiss")
+    def ap_candidate_dismiss():
+        mobile = request.form.get("view") == "mobile"
+        destination = "wifi_mobile" if mobile else "ap_management"
+        signer = URLSafeTimedSerializer(app.secret_key, salt="ap-candidate-dismiss-v1")
+        try:
+            if "confirmation" in request.form:
+                try:
+                    data = signer.loads(request.form["confirmation"], max_age=300)
+                except BadSignature:
+                    raise ValueError("削除確認が無効です。選び直してください") from None
+                if data["csrf"] != session["_csrf"]:
+                    abort(400)
+                count = ap_access.dismiss_candidate(data["mac"], data["period_id"])
+                flash("候補一覧から削除しました。" if count else "既に削除済みです。", "success")
+            else:
+                mac = normalize_mac(request.form.get("mac", ""))
+                _, snapshots = ap_jobs.view()
+                candidates, _ = ap_candidates(snapshots)
+                candidate = next((item for item in candidates if item["mac"] == mac), None)
+                if candidate is None:
+                    raise ValueError("対象候補がありません。画面を更新してください")
+                confirmation = signer.dumps({"csrf": session["_csrf"], "mac": mac,
+                                             "period_id": candidate["period_id"]})
+                return render_template("ap_candidate_dismiss.html", item=candidate,
+                                       mobile=mobile, confirmation=confirmation)
+        except ValueError as exc:
+            flash(str(exc), "error")
+        return redirect(url_for(destination), code=303)
 
     @app.get("/wifi")
     def wifi_mobile():
@@ -405,10 +440,11 @@ def create_app(config, auth=None):
         now = timestamp()
         deadline = filter_window["deadline"] if filter_window and filter_window["state"] == "active" else None
         delay = 8 if active else (max(8, min(60, deadline - now + 2)) if deadline is not None else 0)
+        candidates, periods = ap_candidates(snapshots)
         return render_template("wifi_mobile.html", sources=tuple(AP_MODELS), snapshots=snapshots,
                                filter_states=filter_states, filter_window=filter_window,
                                active=active, latest=jobs[0] if jobs else None,
-                               candidates=ap_candidates(snapshots), candidates_known=set(snapshots) == set(AP_MODELS),
+                               candidates=candidates, release_periods=periods, candidates_known=set(snapshots) == set(AP_MODELS),
                                refresh_delay=delay, supported=set(config.ap_sources) == set(AP_MODELS))
 
     @app.post("/wifi/refresh")
@@ -440,10 +476,11 @@ def create_app(config, auth=None):
         if set(snapshots) == set(AP_MODELS):
             a, b = (snapshots[ip][1] for ip in AP_MODELS)
             diff = (sorted(a - b), sorted(b - a))
+        candidates, periods = ap_candidates(snapshots)
         return render_template("ap_access.html", sources=ap_access.sources,
                                jobs=jobs, snapshots=snapshots, diff=diff,
                                filter_states=filter_states, filter_window=filter_window,
-                               candidates=ap_candidates(snapshots), candidates_known=set(snapshots) == set(AP_MODELS),
+                               candidates=candidates, release_periods=periods, candidates_known=set(snapshots) == set(AP_MODELS),
                                automation_supported=set(config.ap_sources) == set(AP_MODELS),
                                requests=items, confirmations=confirmations,
                                events=ap_access.recent(timestamp()), prefill_mac=prefill_mac,
