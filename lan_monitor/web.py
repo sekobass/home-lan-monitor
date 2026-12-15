@@ -17,6 +17,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
+from .ap_access import ApAccess, normalize_mac
 from .auth import Auth
 from .investigation import PROTOCOL_LABELS, PROTOCOL_STATES, SOURCE_LABELS, STATE_HELP, STATE_LABELS, combined_information
 from .lan_probe import PORT_LABELS
@@ -184,6 +185,7 @@ def create_app(config, auth=None):
         auth = Auth.load(config.auth_file)
     store = Store(config.database)
     store.initialize()
+    ap_access = ApAccess(store, config.ap_sources)
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=auth.secret_key, TRUSTED_HOSTS=[str(config.host)],
@@ -308,7 +310,7 @@ def create_app(config, auth=None):
             profiles=profiles, reported_names=reported_names, mdns_field_labels=MDNS_FIELD_LABELS,
             investigations=investigations, investigation_counts=Counter(item["outcome"] for item in investigations.values()),
             enhanced_discovery=config.enhanced_discovery, investigation_labels=STATE_LABELS, investigation_help=STATE_HELP,
-            details=details,
+            details=details, ap_last=ap_access.latest(now),
             protocol_labels=PROTOCOL_LABELS, protocol_states=PROTOCOL_STATES, source_labels=SOURCE_LABELS,
             port_labels=PORT_LABELS,
         )
@@ -341,6 +343,52 @@ def create_app(config, auth=None):
             if label:
                 labels[mac] = label
         return combined, labels, details
+
+    @app.get("/ap-access")
+    def ap_management():
+        items, confirmations = ap_access.requests()
+        prefill_mac = request.args.get("mac", "")
+        prefill_name = ""
+        if prefill_mac:
+            try:
+                prefill_mac = normalize_mac(prefill_mac)
+            except ValueError:
+                abort(400)
+            row = store.device(prefill_mac)
+            if row is not None:
+                prefill_name = row["name"] or prefill_mac
+        return render_template("ap_access.html", sources=ap_access.sources,
+                               requests=items, confirmations=confirmations,
+                               events=ap_access.recent(timestamp()), prefill_mac=prefill_mac,
+                               prefill_name=prefill_name)
+
+    @app.post("/ap-access/request")
+    def ap_request():
+        try:
+            desired = request.form.get("desired")
+            if desired not in {"0", "1"}:
+                raise ValueError("希望状態が無効です")
+            ap_access.set_request(request.form.get("mac", ""), request.form.get("name", ""),
+                                  int(desired), timestamp())
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("希望状態を保存しました。APの設定は変更していません。", "success")
+        return redirect(url_for("ap_management"), code=303)
+
+    @app.post("/ap-access/confirm")
+    def ap_confirm():
+        try:
+            present = request.form.get("present")
+            if present not in {"0", "1"}:
+                raise ValueError("確認状態が無効です")
+            ap_access.confirm(request.form.get("mac", ""), request.form.get("source", ""),
+                              int(present), timestamp())
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("APの手動確認結果を保存しました。", "success")
+        return redirect(url_for("ap_management"), code=303)
 
     @app.get("/investigations")
     def investigations():
