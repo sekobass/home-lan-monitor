@@ -327,3 +327,17 @@ if (table) {
   enableRefresh(refresh, () => changed || document.activeElement?.closest("input, select, textarea, button, a"),
     () => window.location.reload());
 }
+
+const apDirectForm = document.querySelector("#ap-direct-form");
+if (apDirectForm) {
+  const operation = apDirectForm.elements.namedItem("desired");
+  const button = apDirectForm.querySelector('button[type="submit"]');
+  const updateApButton = () => {
+    const removing = operation.value === "0";
+    button.textContent = removing ? "削除確認へ" : "登録実行";
+    button.classList.toggle("danger", removing);
+    button.classList.toggle("primary", !removing);
+  };
+  operation.addEventListener("change", updateApButton);
+  updateApButton();
+}
