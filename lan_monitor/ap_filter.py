@@ -20,8 +20,11 @@ CREATE TABLE IF NOT EXISTS ap_filter_window (
 """
 
 
+class ApError(Exception):
+    pass
+
+
 def read_filter(text):
-    from .buffalo import ApError
     class Parser(HTMLParser):
         def __init__(self):
             super().__init__()
@@ -43,7 +46,7 @@ def read_filter(text):
 
 
 def filter_payload(text, enabled):
-    from .buffalo import ApError, Form, pc_time
+    from .buffalo import Form, pc_time
     read_filter(text)
     if not re.search(r"""KidsTimerEnable\s*=\s*['"]0['"]""", text):
         raise ApError("KidsTimer設定確認失敗")
@@ -128,7 +131,7 @@ class FilterJobs:
                        (job["id"], ip, int(time.time()), json.dumps(values)))
 
     def run_filter(self, job, clients):
-        from .buffalo import AP_MODELS, ApError
+        from .buffalo import AP_MODELS
         enabled = bool(job["desired"])
         detail = [job["detail"]] if job["detail"] else []
         error = False
@@ -157,6 +160,8 @@ class FilterJobs:
                     if not enabled and (states != (True, True) or values != original[ip]):
                         raise ApError("事前確認後の設定変化")
                     if enabled:
+                        if not values:
+                            raise ApError("空のMACリストでは制限を有効化できません")
                         self.filter_backup(job, ip, values)
                     if states != (enabled, enabled):
                         filter_payload(text, enabled)
