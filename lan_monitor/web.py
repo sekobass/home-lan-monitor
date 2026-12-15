@@ -222,7 +222,8 @@ def create_app(config, auth=None):
         if request.endpoint in (None, "static"):
             return
         if request.endpoint != "login" and not session.get("authenticated"):
-            return redirect(url_for("login"), code=303)
+            mobile = request.endpoint in {"wifi_mobile", "wifi_refresh"} or (request.endpoint == "ap_filter" and request.form.get("view") == "mobile")
+            return redirect(url_for("login", **({"view": "mobile"} if mobile else {})), code=303)
         if request.method == "POST":
             submitted = request.form.get("_csrf", "")
             expected = session.get("_csrf")
@@ -261,28 +262,32 @@ def create_app(config, auth=None):
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
+        mobile = request.args.get("view") == "mobile"
+        destination = "wifi_mobile" if mobile else "dashboard"
+        template = "wifi_login.html" if mobile else "login.html"
         if session.get("authenticated"):
-            return redirect(url_for("dashboard"), code=303)
+            return redirect(url_for(destination), code=303)
         if request.method == "POST":
             address = request.remote_addr
             if not store.reserve_login(address, timestamp()):
                 flash("試行回数の上限に達しました。時間をおいて再試行してください。", "error")
-                return render_template("login.html"), 429
+                return render_template(template), 429
             password = request.form.get("password", "")
             if 1 <= len(password) <= 256 and check_password_hash(auth.password_hash, password):
                 store.clear_login_failures(address)
                 session.clear()
                 session.permanent = True
                 session["authenticated"] = True
-                return redirect(url_for("dashboard"), code=303)
+                return redirect(url_for(destination), code=303)
             flash("パスワードが正しくありません。", "error")
-            return render_template("login.html"), 401
-        return render_template("login.html")
+            return render_template(template), 401
+        return render_template(template)
 
     @app.post("/logout")
     def logout():
+        mobile = request.form.get("view") == "mobile"
         session.clear()
-        return redirect(url_for("login"), code=303)
+        return redirect(url_for("login", **({"view": "mobile"} if mobile else {})), code=303)
 
     @app.get("/")
     def dashboard():
@@ -346,6 +351,30 @@ def create_app(config, auth=None):
             if label:
                 labels[mac] = label
         return combined, labels, details
+
+    @app.get("/wifi")
+    def wifi_mobile():
+        jobs, snapshots = ap_jobs.view()
+        filter_states, filter_window, _ = ap_jobs.filter_view()
+        active = next((job for job in jobs if job["state"] in ("queued", "running")), None)
+        # Refresh the page while a job is outstanding, or when a timer reaches its deadline.
+        now = timestamp()
+        deadline = filter_window["deadline"] if filter_window and filter_window["state"] == "active" else None
+        delay = 8 if active else (max(8, min(60, deadline - now + 2)) if deadline is not None else 0)
+        return render_template("wifi_mobile.html", sources=tuple(AP_MODELS), snapshots=snapshots,
+                               filter_states=filter_states, filter_window=filter_window,
+                               active=active, latest=jobs[0] if jobs else None,
+                               refresh_delay=delay, supported=set(config.ap_sources) == set(AP_MODELS))
+
+    @app.post("/wifi/refresh")
+    def wifi_refresh():
+        try:
+            ap_jobs.enqueue()
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            ap_queued()
+        return redirect(url_for("wifi_mobile"), code=303)
 
     @app.get("/ap-access")
     def ap_management():
@@ -458,6 +487,8 @@ def create_app(config, auth=None):
 
     @app.post("/ap-access/filter")
     def ap_filter():
+        mobile = request.form.get("view") == "mobile"
+        destination = "wifi_mobile" if mobile else "ap_management"
         if set(config.ap_sources) != set(AP_MODELS):
             abort(400)
         signer = URLSafeTimedSerializer(app.secret_key, salt="ap-filter-v1")
@@ -480,14 +511,14 @@ def create_app(config, auth=None):
                 if window:
                     raise ValueError("先に両APの制限を有効化してください")
                 confirmation = signer.dumps({"csrf": session["_csrf"], "minutes": minutes, "last": last})
-                return render_template("ap_filter_confirm.html", minutes=minutes, confirmation=confirmation)
+                return render_template("ap_filter_confirm.html", minutes=minutes, confirmation=confirmation, mobile=mobile)
             else:
                 raise ValueError("制限操作が無効です")
         except ValueError as exc:
             flash(str(exc), "error")
         else:
             ap_queued()
-        return redirect(url_for("ap_management"), code=303)
+        return redirect(url_for(destination), code=303)
 
     @app.post("/ap-access/cancel")
     def ap_cancel():
