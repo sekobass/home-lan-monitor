@@ -43,6 +43,8 @@ class NoRedirects(HTTPRedirectHandler):
 
 
 def notice_content(notice):
+    if notice["kind"] == "ap_failed":
+        return "自宅LAN AP設定処理異常", "AP接続管理の操作結果を確認してください。自動再送は行いません。"
     if notice["kind"] == "initial":
         return (
             "自宅LAN監視 初回登録",

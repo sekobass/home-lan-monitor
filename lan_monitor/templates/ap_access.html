@@ -2,7 +2,7 @@
 {% block title %}AP接続管理 | 自宅LAN監視{% endblock %}
 {% block content %}
 <h1>AP接続管理</h1>
-<p>LANモニターの承認とBUFFALOの接続許可は別です。ここでは登録・削除の希望と、管理画面で実際に確認した状態を管理します。APへの設定書き込みは行いません。</p>
+<p>LANモニターの承認とBUFFALOの接続許可は別です。希望状態を保存しただけではAPは変更されません。実機反映ボタンで両APを順番に変更します。</p>
 {% if not sources %}<p class="flash info">設定ファイルの [ap] sources に受信対象APを指定してください。</p>{% endif %}
 <section class="panel">
   <h2>MACアドレスの手動登録・削除申請</h2>
@@ -14,13 +14,56 @@
     <button class="button primary" type="submit">申請を保存</button>
   </form>
 </section>
+{% if automation_supported %}
+<section class="panel">
+  <h2>実機一覧・差分確認</h2>
+  <p>最新の取得結果です。現在の状態を保証するものではありません。更新に時間がかかるため画面を再読み込みしてください。</p>
+  <form method="post" action="{{ url_for('ap_apply') }}" class="actions">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <button name="action" value="refresh" type="submit" class="button">両APの登録一覧を取得（変更なし）</button>
+  </form>
+  {% for source in sources %}
+    {% set snap = snapshots.get(source) %}
+    <p><strong>{{ source }}</strong>
+    {% if snap %} {{ snap[1]|length }}件 / {{ snap[0]|datetime }} JST{% else %} 未取得・確認不能{% endif %}</p>
+    {% if snap %}<details><summary>登録MAC一覧</summary><p class="mono">{{ snap[1]|sort|join(' / ') }}</p></details>{% endif %}
+  {% endfor %}
+  {% if diff is not none %}
+    <p>AP16のみ（{{ diff[0]|length }}件）：{{ diff[0]|join(' / ') or 'なし' }}</p>
+    <p>AP17のみ（{{ diff[1]|length }}件）：{{ diff[1]|join(' / ') or 'なし' }}</p>
+    <p class="sub">差分は自動で削除・統合しません。対象MACの登録申請を作成し、個別に反映してください。</p>
+  {% endif %}
+</section>
+<section class="panel">
+  <h2>実機操作履歴（最新30件）</h2>
+  <p>設定変更ごとに35秒以上待機します。結果が不明な場合は再送せず、登録一覧を取得してください。</p>
+  <form method="post" action="{{ url_for('ap_cancel') }}">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <button type="submit" class="button">待機中の操作を取消</button>
+  </form>
+  {% for job in jobs %}
+    <div><strong>#{{ job.id }} {{ {'queued':'待機中','running':'実行中','done':'確認完了','failed':'要確認','cancelled':'取消'}.get(job.state,job.state) }}</strong>
+      <span class="sub">{{ job.created_at|datetime }} JST</span>
+      <p>{{ job.mac or '一覧取得' }} {{ ('登録' if job.desired else '削除') if job.mac else '' }} {{ job.detail }}</p>
+    </div>
+  {% else %}<p>操作履歴はありません。</p>{% endfor %}
+</section>
+{% else %}<p>自動実機操作は検証済みの192.168.3.16と192.168.3.17に限定します。</p>{% endif %}
 <section class="panel">
   <h2>AP別の反映確認</h2>
-  <p>APのMACリストを確認してから、実際の登録有無を記録してください。確認記録は自動同期の結果ではありません。</p>
+  <p>実機一覧の取得結果と確認記録を区別して表示します。手動確認は実機操作を伴いません。</p>
   {% for item in requests %}
   <div class="section-heading"><h3>{{ item.name }} <span class="mono">{{ item.mac }}</span></h3>
     <span class="badge neutral">{{ '登録希望' if item.desired else '削除希望' }}</span></div>
   <p class="sub">希望更新 {{ item.changed_at|datetime }} JST</p>
+  {% if automation_supported %}
+  <form method="post" action="{{ url_for('ap_apply') }}" class="actions">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="mac" value="{{ item.mac }}">
+    <button class="button {{ 'primary' if item.desired else '' }}" type="submit">{{ '両APへ登録・不足分を同期' if item.desired else '両APから削除' }}</button>
+    <span class="sub">クリックで実機変更を申請します。無線接続が一時切断される場合があります。</span>
+  </form>
+  {% endif %}
   {% for source in sources %}
     {% set checked = confirmations.get((item.mac, source)) %}
     <form method="post" action="{{ url_for('ap_confirm') }}" class="actions">
@@ -28,6 +71,8 @@
       <input type="hidden" name="mac" value="{{ item.mac }}">
       <input type="hidden" name="source" value="{{ source }}">
       <strong>{{ source }}</strong>
+      {% set snap = snapshots.get(source) %}
+      {% if snap %}<span>実機取得: {{ "登録あり" if item.mac in snap[1] else "登録なし" }} / {{ snap[0]|datetime }}</span>{% else %}<span>実機取得: 不明</span>{% endif %}
       {% if checked %}
       <span class="badge {{ 'good' if checked.present == item.desired else 'warn' }}">{{ '反映確認済み' if checked.present == item.desired else '希望と不一致' }}</span>
       <span class="sub">{{ '登録あり' if checked.present else '登録なし' }} / {{ checked.checked_at|datetime }} JST</span>

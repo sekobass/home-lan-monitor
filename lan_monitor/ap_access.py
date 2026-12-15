@@ -1,4 +1,4 @@
-"""Read-only BUFFALO syslog observations and a separate AP approval ledger."""
+"""BUFFALO syslog observations and a separate AP approval ledger."""
 import argparse
 import logging
 import re
@@ -153,6 +153,8 @@ class ApAccess:
         if len(name) > 100 or not name or desired not in (0, 1):
             raise ValueError("機器名と登録・削除の指定を確認してください")
         with self.store.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM ap_jobs WHERE mac=? AND state IN ('queued','running')", (mac,)).fetchone():
+                raise ValueError("AP処理中の申請は変更できません")
             prior = db.execute("SELECT * FROM ap_requests WHERE mac=?", (mac,)).fetchone()
             if prior is None:
                 if db.execute("SELECT COUNT(*) FROM ap_requests").fetchone()[0] >= 4096:
