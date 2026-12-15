@@ -211,6 +211,14 @@
               {{ acquired_field('初回検出日時（JST）', values.first) }}
               {{ acquired_field('最終検出日時（JST）', values.recent) }}
               {{ acquired_field('最終検出方法', values.detection_method) }}
+              {% set ap = ap_last.get(row.mac|lower) %}
+              {% if ap %}
+              {{ acquired_field('最終WPA2認証AP（syslog）', ap.source_ip ~ ' / ' ~ ap.interface) }}
+              {{ acquired_field('AP認証ログ受信日時（JST）', ap.received_at|datetime) }}
+              {{ acquired_field('AP接続の参考状態', '後続の切断ログあり' if ap.disconnected else '後続の切断ログなし（現在の接続は未確定）') }}
+              {% else %}
+              {{ acquired_field('最終WPA2認証AP（syslog）', '不明（ログ未取得）') }}
+              {% endif %}
               {{ acquired_field('備考', values.notes) }}
             </dl>
             {% if not row.online and not row.approved %}
