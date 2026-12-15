@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 
 from .ap_access import AP_SCHEMA
+from .buffalo import SCHEMA as AP_JOB_SCHEMA
 from .config import InvestigationPolicy
 from .products import specific_names
 from .scanner import UNKNOWN
@@ -155,6 +156,7 @@ NOTICE_LABELS = {
     "new": "新規機器検出",
     "return": "承認解除後の再接続",
     "test": "テスト通知",
+    "ap_failed": "AP設定処理異常",
 }
 
 
@@ -260,7 +262,7 @@ class Store:
                         mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
                         if mode != "wal":
                             raise RuntimeError("SQLite WAL を有効化できません")
-                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + MDNS_SCHEMA + AP_SCHEMA)
+                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + MDNS_SCHEMA + AP_SCHEMA + AP_JOB_SCHEMA)
                     if "priority" not in {column["name"] for column in db.execute("PRAGMA table_info(device_investigations)")}:
                         db.execute("ALTER TABLE device_investigations ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
                     if "last_seen_method" not in {column["name"] for column in db.execute("PRAGMA table_info(devices)")}:
