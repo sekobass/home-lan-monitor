@@ -1,0 +1,78 @@
+{% extends "wifi_base.html" %}
+{% block content %}
+<div data-wifi-refresh="{{ refresh_delay }}">
+  {% if not supported %}
+    <p class="flash error">検証済みの2台のAPが設定されていません。</p>
+  {% endif %}
+  <section class="panel wifi-panel">
+    <h1>アクセス制限</h1>
+    <p class="sub">最終取得結果（リアルタイムではありません）</p>
+    {% for ip in sources %}
+      {% set f = filter_states.get(ip) %}
+      {% set snap = snapshots.get(ip) %}
+      <article class="wifi-ap">
+        <div class="wifi-ap-heading"><strong>AP{{ ip.rsplit('.',1)[1] }}</strong><span>{{ snap[1]|length ~ '件登録' if snap else '登録数不明' }}</span></div>
+        <div class="wifi-bands">
+          {% if f %}
+            <span class="badge {{ 'good' if f.band24 else 'warn' }}">2.4GHz {{ '有効' if f.band24 else '解除' }}</span>
+            <span class="badge {{ 'good' if f.band5 else 'warn' }}">5GHz {{ '有効' if f.band5 else '解除' }}</span>
+          {% else %}
+            <span class="badge warn">制限状態：不明</span>
+          {% endif %}
+        </div>
+        <p class="sub">{{ f.checked_at|datetime ~ ' JST' if f else '状態を取得してください' }}</p>
+      </article>
+    {% endfor %}
+    {% if filter_window %}
+      {% if filter_window.state == 'failed' %}
+        <p class="flash error">復旧に失敗しました。実機を確認し、制限を有効化してください。</p>
+      {% elif filter_window.state == 'restoring' %}
+        <p class="flash info">自動復旧処理中</p>
+      {% elif filter_window.deadline %}
+        <p class="flash info">自動復旧開始予定：{{ filter_window.deadline|datetime }} JST</p>
+      {% else %}
+        <p class="flash info">手動復旧モード：有効化するまで制限は解除されたままです。</p>
+      {% endif %}
+    {% endif %}
+    <form method="post" action="{{ url_for('wifi_refresh') }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button type="submit" class="button wifi-action" {{ 'disabled' if active or not supported else '' }}>実機状態を更新</button>
+    </form>
+  </section>
+  <section class="panel wifi-panel">
+    <h2>制限を切り替える</h2>
+    <form method="post" action="{{ url_for('ap_filter') }}" class="wifi-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <input type="hidden" name="view" value="mobile">
+      <label>解除時間
+        <select name="minutes" {{ 'disabled' if active or filter_window or not supported else '' }}>
+          <option value="5">5分</option>
+          <option value="10" selected>10分</option>
+          <option value="30">30分</option>
+          <option value="60">60分</option>
+          <option value="0">手動復旧</option>
+        </select>
+      </label>
+      <button class="button wifi-action wifi-release" name="action" value="disable" type="submit" {{ 'disabled' if active or filter_window or not supported else '' }}>アクセス制限を解除</button>
+    </form>
+    <form method="post" action="{{ url_for('ap_filter') }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <input type="hidden" name="view" value="mobile">
+      <button class="button wifi-action wifi-enable" name="action" value="enable" type="submit" {{ 'disabled' if active or not supported else '' }}>アクセス制限を有効化</button>
+    </form>
+    <p class="sub">登録リストは保持します。設定変更時にWi-Fiが一時切断される場合があります。復旧にはPiの稼働が必要です。</p>
+  </section>
+  <section class="panel wifi-panel" aria-live="polite">
+    <h2>操作結果</h2>
+    {% if active or latest %}
+      {% set job = active or latest %}
+      <strong>{{ {'queued':'待機中','running':'実行中','done':'確認完了','failed':'要確認','cancelled':'取消'}.get(job.state,job.state) }}</strong>
+      <p>{{ job.mac or ('一覧取得' if job.desired is none else ('制限有効化' if job.desired else '制限解除')) }} {{ ('登録' if job.desired else '削除') if job.mac else '' }}</p>
+      <p class="sub">{{ job.created_at|datetime }} JST / #{{ job.id }}</p>
+      {% if job.detail %}<p>{{ job.detail }}</p>{% endif %}
+      {% if active %}<p class="sub">処理中は自動で表示を更新します。無線切断時は再接続してください。</p>{% endif %}
+    {% else %}<p>操作履歴はありません。</p>{% endif %}
+  </section>
+  <footer><a href="{{ url_for('ap_management') }}">詳細AP管理画面</a></footer>
+</div>
+{% endblock %}
