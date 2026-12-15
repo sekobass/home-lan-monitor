@@ -213,7 +213,7 @@ class Jobs:
     def __init__(self, store, sources):
         self.store, self.sources = store, tuple(sources)
 
-    def enqueue(self, mac=None):
+    def enqueue(self, mac=None, expected_desired=None):
         if set(self.sources) != set(AP_MODELS):
             raise ValueError("自動操作は検証済みの2台に限定しています")
         with self.store.connection(write=True) as db:
@@ -225,12 +225,32 @@ class Jobs:
                 if row is None:
                     raise ValueError("申請を先に保存してください")
                 desired = row["desired"]
+                if expected_desired is not None and desired != expected_desired:
+                    raise ValueError("申請内容が変わりました。画面を更新してください")
                 if not desired and mac in PROTECTED:
                     raise ValueError("管理機器は削除できません")
             else:
                 desired = None
             db.execute("INSERT INTO ap_jobs(mac,desired,state,created_at) VALUES(?,?,'queued',?)",
                        (mac, desired, int(time.time())))
+
+    def submit(self, mac, name, desired):
+        """Persist the request and queue exactly one job atomically."""
+        from .ap_access import ApAccess
+        if set(self.sources) != set(AP_MODELS):
+            raise ValueError("自動操作は検証済みの2台に限定しています")
+        mac = normalize_mac(mac)
+        if desired not in (0, 1):
+            raise ValueError("登録・削除の指定を確認してください")
+        if not desired and mac in PROTECTED:
+            raise ValueError("管理機器は削除できません")
+        now = int(time.time())
+        with self.store.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM ap_jobs WHERE state IN ('queued','running')").fetchone():
+                raise ValueError("AP処理が実行中または待機中です")
+            ApAccess.save_request(db, mac, name, desired, now)
+            db.execute("INSERT INTO ap_jobs(mac,desired,state,created_at) VALUES(?,?,'queued',?)",
+                       (mac, desired, now))
 
     def view(self):
         with self.store.connection() as db:
