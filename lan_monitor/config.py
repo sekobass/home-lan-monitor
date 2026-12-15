@@ -36,6 +36,7 @@ class Config:
     investigation: InvestigationPolicy = InvestigationPolicy()
     auxiliary_presence: bool = True
     auxiliary_tcp_ports: tuple[int, ...] = (4070, 443, 80)
+    ap_sources: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path):
@@ -80,6 +81,13 @@ class Config:
             or type(port) is not int or not 1024 <= port <= 65535
         ):
             raise ValueError("監視ネットワーク、Webアドレス、ポート、または間隔の設定が無効です")
+        default_aps = ["192.168.3.16", "192.168.3.17"] if str(network) == "192.168.3.0/24" and str(host) not in {"192.168.3.16", "192.168.3.17"} else []
+        raw_sources = data.get("ap", {}).get("sources", default_aps)
+        if not isinstance(raw_sources, list) or len(raw_sources) > 8 or any(not isinstance(value, str) for value in raw_sources):
+            raise ValueError("AP sources は8件以下のIPv4アドレスのリストを指定してください")
+        sources = tuple(str(ipaddress.IPv4Address(value)) for value in raw_sources)
+        if len(set(sources)) != len(sources) or any(ipaddress.IPv4Address(value) not in network or ipaddress.IPv4Address(value) in (host, network.network_address, network.broadcast_address) for value in sources):
+            raise ValueError("AP sources は監視範囲内の重複しないAPアドレスを指定してください")
         defaults = InvestigationPolicy()
         settings = (
             ("auto_investigation_limit", "auto_limit", 0, 16),
@@ -98,7 +106,7 @@ class Config:
             path.parent / web["auth_file"],
             network, interface, interval, timeout, host, port, mdns_enabled, mdns_timeout, enhanced_discovery,
             offline_after, InvestigationPolicy(**values),
-            auxiliary_presence, tuple(dict.fromkeys(auxiliary_tcp_ports)),
+            auxiliary_presence, tuple(dict.fromkeys(auxiliary_tcp_ports)), sources,
         )
 
 
