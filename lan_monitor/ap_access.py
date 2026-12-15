@@ -40,6 +40,30 @@ CREATE TABLE IF NOT EXISTS ap_request_history (
     source_ip TEXT,
     changed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ap_release_periods (
+    id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, ended_at INTEGER,
+    estimated INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ap_release_open ON ap_release_periods((1)) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS ap_release_candidates (
+    period_id INTEGER NOT NULL REFERENCES ap_release_periods(id), mac TEXT NOT NULL,
+    first_seen INTEGER NOT NULL, received_at INTEGER NOT NULL, source_ip TEXT NOT NULL,
+    dismissed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(period_id,mac)
+);
+CREATE TABLE IF NOT EXISTS ap_release_migration (
+    id INTEGER PRIMARY KEY CHECK(id=1)
+);
+CREATE TRIGGER IF NOT EXISTS ap_release_capture AFTER INSERT ON ap_events
+WHEN NEW.kind='authenticated' AND NEW.station_mac IS NOT NULL
+BEGIN
+    INSERT INTO ap_release_candidates(period_id,mac,first_seen,received_at,source_ip)
+    SELECT id,NEW.station_mac,NEW.received_at,NEW.received_at,NEW.source_ip
+    FROM ap_release_periods WHERE ended_at IS NULL AND NEW.received_at>=started_at
+    ON CONFLICT(period_id,mac) DO UPDATE SET
+        first_seen=MIN(first_seen,excluded.first_seen),
+        source_ip=CASE WHEN excluded.received_at>=received_at THEN excluded.source_ip ELSE source_ip END,
+        received_at=MAX(received_at,excluded.received_at);
+END;
 """
 MAC = r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"
 HEADER = re.compile(r"^(?:<\d{1,3}>)?\s*\[(" + MAC + r")\]\s+AP([0-9a-fA-F]{12})\s+([A-Z0-9_-]+):\s*(.*)$")
@@ -88,6 +112,38 @@ def parse_packet(data):
                 return None
             interface = iface
     return ap_mac.lower(), category, kind, mac, interface, message[:2048]
+
+
+def migrate_release_history(db):
+    """One-time reconstruction from old verified operations and retained logs."""
+    if db.execute("SELECT 1 FROM ap_release_migration WHERE id=1").fetchone():
+        return
+    window = db.execute("SELECT * FROM ap_filter_window WHERE id=1").fetchone()
+    releases = db.execute("""SELECT j.id,j.state,MAX(b.checked_at) AS started
+        FROM ap_jobs j JOIN ap_filter_jobs f ON f.job_id=j.id
+        JOIN ap_job_backups b ON b.job_id=j.id
+        WHERE j.mac IS NULL AND j.desired=0
+        GROUP BY j.id HAVING COUNT(*)=2 ORDER BY j.id""").fetchall()
+    for row in releases:
+        end = db.execute("""SELECT finished_at FROM ap_jobs
+            WHERE id>? AND mac IS NULL AND desired=1 AND state='done'
+            ORDER BY id LIMIT 1""", (row["id"],)).fetchone()
+        active = window is not None and row["id"] == releases[-1]["id"] and end is None
+        if row["state"] != "done" and not active:
+            continue
+        if end is None and not active:
+            continue
+        ended = end["finished_at"] if end else None
+        db.execute("INSERT OR IGNORE INTO ap_release_periods VALUES(?,?,?,1)", (row["id"], row["started"], ended))
+        db.execute("""INSERT OR IGNORE INTO ap_release_candidates(period_id,mac,first_seen,received_at,source_ip)
+            SELECT ?,e.station_mac,MIN(e.received_at),MAX(e.received_at),
+            (SELECT x.source_ip FROM ap_events x WHERE x.station_mac=e.station_mac
+                AND x.kind='authenticated' AND x.received_at>=? AND (? IS NULL OR x.received_at<=?)
+                ORDER BY x.received_at DESC,x.id DESC LIMIT 1)
+            FROM ap_events e WHERE e.kind='authenticated' AND e.station_mac IS NOT NULL
+                AND e.received_at>=? AND (? IS NULL OR e.received_at<=?)
+            GROUP BY e.station_mac""", (row["id"],row["started"],ended,ended,row["started"],ended,ended))
+    db.execute("INSERT INTO ap_release_migration VALUES(1)")
 
 
 class ApAccess:
@@ -140,6 +196,20 @@ class ApAccess:
                 f"SELECT * FROM ap_events WHERE received_at>=? AND source_ip IN ({placeholders}) ORDER BY id DESC LIMIT ?",
                 (now - RETENTION, *self.sources, limit),
             ).fetchall()
+
+    def release_candidates(self):
+        with self.store.connection() as db:
+            periods = db.execute("SELECT * FROM ap_release_periods ORDER BY id DESC").fetchall()
+            rows = db.execute("""SELECT c.*,p.started_at,p.ended_at,p.estimated
+                FROM ap_release_candidates c JOIN ap_release_periods p ON p.id=c.period_id
+                WHERE c.dismissed=0 ORDER BY c.received_at DESC,c.period_id DESC""").fetchall()
+        return rows, periods
+
+    def dismiss_candidate(self, mac, period_id):
+        mac = normalize_mac(mac)
+        with self.store.connection(write=True) as db:
+            return db.execute("""UPDATE ap_release_candidates SET dismissed=1
+                WHERE mac=? AND period_id<=? AND dismissed=0""", (mac, period_id)).rowcount
 
     def requests(self):
         with self.store.connection() as db:
