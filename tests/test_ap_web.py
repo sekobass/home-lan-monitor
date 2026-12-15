@@ -130,3 +130,50 @@ class ApWebTest(unittest.TestCase):
         response = self.client.post("/ap-access/filter", data={"action": "enable"},
                                     base_url=self.base, environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
         self.assertEqual(response.status_code, 400)
+
+    def test_mobile_view_and_filter_confirmation(self):
+        response = self.client.get("/wifi", base_url=self.base,
+                                   environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("自宅Wi-Fi管理", response.get_data(as_text=True))
+        self.assertIn("制限状態：不明", response.get_data(as_text=True))
+        response = self.post("/ap-access/filter", action="disable", minutes="5", view="mobile")
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        self.assertIn("wifi.css", body)
+        self.assertIn('name="view" value="mobile"', body)
+        self.assertIn('href="/wifi"', body)
+        signed = html.unescape(re.search(r'name="confirmation" value="([^"]+)"', body)[1])
+        self.assertEqual(self.rows("ap_jobs"), [])
+        response = self.post("/ap-access/filter", confirmation=signed, view="mobile")
+        self.assertEqual((response.status_code, response.location), (303, "/wifi"))
+        self.assertEqual(self.rows("ap_filter_jobs")[0]["minutes"], 5)
+        self.post("/ap-access/cancel")
+        response = self.post("/ap-access/filter", action="enable", view="mobile")
+        self.assertEqual((response.status_code, response.location), (303, "/wifi"))
+        self.assertEqual(self.rows("ap_jobs")[1]["desired"], 1)
+
+    def test_mobile_refresh_and_authentication(self):
+        response = self.post("/wifi/refresh")
+        self.assertEqual((response.status_code, response.location), (303, "/wifi"))
+        self.assertIsNone(self.rows("ap_jobs")[0]["desired"])
+        response = self.client.post("/wifi/refresh", data={}, base_url=self.base,
+                                    environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+        self.assertEqual(response.status_code, 400)
+        self.post("/logout", view="mobile")
+        response = self.client.get("/wifi", base_url=self.base,
+                                   environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+        self.assertEqual((response.status_code, response.location), (303, "/login?view=mobile"))
+        response = self.client.get(response.location, base_url=self.base,
+                                   environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+        body = response.get_data(as_text=True)
+        self.assertIn("wifi.css", body)
+        csrf = html.unescape(re.search(r'name="_csrf" value="([^"]+)"', body)[1])
+        response = self.client.post("/login?view=mobile", data={"_csrf": csrf, "password": PASSWORD},
+                                    base_url=self.base, environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+        self.assertEqual((response.status_code, response.location), (303, "/wifi"))
+
+    def test_mobile_does_not_accept_external_access(self):
+        response = self.client.get("/wifi", base_url=self.base,
+                                   environ_overrides={"REMOTE_ADDR": "203.0.113.1"})
+        self.assertEqual(response.status_code, 403)
