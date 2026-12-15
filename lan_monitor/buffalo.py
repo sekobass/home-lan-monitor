@@ -242,6 +242,9 @@ class Jobs:
         with self.store.connection(write=True) as db:
             row = db.execute("SELECT * FROM ap_jobs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
             if row:
+                if int(time.time()) - row['created_at'] > 300:
+                    db.execute("UPDATE ap_jobs SET state='cancelled',finished_at=?,detail='待機期限切れ。再申請してください' WHERE id=?", (int(time.time()),row['id']))
+                    return None
                 db.execute("UPDATE ap_jobs SET state='running' WHERE id=?", (row["id"],))
             return row
 
@@ -265,12 +268,15 @@ class Jobs:
             # Preflight both APs before modifying either. Persist full lists.
             original = {}
             for ip, client in clients.items():
-                values = read_list(client.page())
+                with self.store.connection(write=True) as db:
+                    db.execute("DELETE FROM ap_snapshots WHERE source_ip=?", (ip,))
+                text = client.page()
+                values = read_list(text)
                 original[ip] = values
                 self.snapshot(ip, values)
                 if mac is not None:
-                    if desired and mac not in values and len(values) >= 64:
-                        raise ApError("登録上限")
+                    if bool(mac in values) != bool(desired):
+                        payload(text, mac, desired)  # validate both forms before first write
                     with self.store.connection(write=True) as db:
                         db.execute("INSERT INTO ap_job_backups VALUES(?,?,?,?)",
                                    (job["id"], ip, int(time.time()), json.dumps(values)))
