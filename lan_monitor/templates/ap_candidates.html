@@ -1,0 +1,25 @@
+<section class="panel{{ ' wifi-panel' if mobile else '' }}">
+  <h2>未登録の接続履歴（過去24時間）</h2>
+  <p class="sub">WPA2認証成功ログと両APの最終取得リストを比較しています。現在接続中とは限りません。片方のAPだけ未登録の機器も表示します。</p>
+  {% if not candidates_known %}
+    <p>両APの登録一覧を取得してください。</p>
+  {% elif candidates %}
+    {% for item in candidates %}
+      <article class="{{ 'wifi-ap' if mobile else 'event' }}">
+        <div><strong>{{ item.name }}</strong><p class="mono">{{ item.mac }}</p></div>
+        <p class="sub">最終認証：AP{{ item.source.rsplit('.',1)[1] }} / {{ item.received_at|datetime }} JST</p>
+        <p>未登録：{% for ip in item.missing %}AP{{ ip.rsplit('.',1)[1] }}{% if not loop.last %}・{% endif %}{% endfor %}</p>
+        <form method="post" action="{{ url_for('ap_request') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          {% if mobile %}<input type="hidden" name="view" value="mobile">{% endif %}
+          <input type="hidden" name="mac" value="{{ item.mac }}">
+          <input type="hidden" name="desired" value="1">
+          <button class="button primary{{ ' wifi-action' if mobile else '' }}" type="submit" {{ 'disabled' if active else '' }}>両APに登録</button>
+        </form>
+      </article>
+    {% endfor %}
+  {% else %}
+    <p>最終取得リストとの差分に該当する認証履歴はありません。</p>
+  {% endif %}
+  <p class="sub">最大30件。登録操作は管理者が対象を確認して実行してください。自動許可はしません。</p>
+</section>
