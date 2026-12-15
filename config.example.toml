@@ -23,3 +23,7 @@ auth_file = "/etc/home-lan-monitor/auth.json"
 
 [storage]
 database = "/var/lib/home-lan-monitor/monitor.sqlite3"
+
+[ap]
+# syslog送信元。設定を空にするとAP監視を無効化します。
+sources = ["192.168.3.16", "192.168.3.17"]
