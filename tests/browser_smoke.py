@@ -310,6 +310,22 @@ def check_page(browser, options, base_url, profile, screenshots, store):
         page.get_by_role("button", name="中止", exact=True).click()
         expect(page.get_by_text(" · 中止 · ", exact=False).last).to_be_visible()
         assert page.evaluate(no_overflow)
+        if profile.startswith("phone"):
+            page.set_viewport_size({"width": 375, "height": 812})
+            page.goto("/wifi")
+            expect(page.get_by_role("heading", name="アクセス制限", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="アクセス制限を解除", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="アクセス制限を有効化", exact=True)).to_be_visible()
+            assert page.evaluate(no_overflow)
+            assert page.get_by_role("button", name="アクセス制限を有効化", exact=True).bounding_box()["height"] >= 44
+            page.get_by_role("button", name="ログアウト", exact=True).click()
+            expect(page.get_by_role("heading", name="ログイン", exact=True)).to_be_visible()
+            page.get_by_label("管理パスワード").fill(PASSWORD)
+            page.get_by_role("button", name="ログイン", exact=True).click()
+            expect(page.get_by_role("heading", name="アクセス制限", exact=True)).to_be_visible()
+            assert page.evaluate(no_overflow)
+            if screenshots:
+                page.screenshot(path=str(screenshots / "iphone-wifi.png"))
         assert not errors, errors
         print(f"{profile}: アコーディオン・自動更新・一括承認・編集・CSV・詳細調査 OK")
 

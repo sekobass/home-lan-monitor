@@ -2,6 +2,7 @@
 {% block title %}AP接続管理 | 自宅LAN監視{% endblock %}
 {% block content %}
 <h1>AP接続管理</h1>
+<p><a class="button" href="{{ url_for('wifi_mobile') }}">iPhone用 Wi-Fi簡易管理</a></p>
 <p>LANモニターの承認とBUFFALOの接続許可は別です。{% if automation_supported %}登録実行で両APを順番に変更します。削除時は確認画面が開きます。{% else %}希望状態の保存のみ行います。{% endif %}</p>
 {% if not sources %}<p class="flash info">設定ファイルの [ap] sources に受信対象APを指定してください。</p>{% endif %}
 <section class="panel">

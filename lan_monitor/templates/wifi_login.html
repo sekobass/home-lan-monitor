@@ -1,0 +1,13 @@
+{% extends "wifi_base.html" %}
+{% block title %}ログイン | 自宅Wi-Fi管理{% endblock %}
+{% block content %}
+<section class="panel wifi-panel">
+  <h1>ログイン</h1>
+  <p>LANモニターと同じ管理パスワードを使用します。</p>
+  <form method="post" action="{{ url_for('login', view='mobile') }}" class="wifi-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>管理パスワード<input type="password" name="password" autocomplete="current-password" required maxlength="256"></label>
+    <button class="button primary wifi-action" type="submit">ログイン</button>
+  </form>
+</section>
+{% endblock %}
