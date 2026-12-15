@@ -18,7 +18,7 @@ from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
 from .ap_access import ApAccess, normalize_mac
-from .buffalo import Jobs, AP_MODELS
+from .buffalo import Jobs, AP_MODELS, PROTECTED
 from .auth import Auth
 from .investigation import PROTOCOL_LABELS, PROTOCOL_STATES, SOURCE_LABELS, STATE_HELP, STATE_LABELS, combined_information
 from .lan_probe import PORT_LABELS
@@ -371,31 +371,86 @@ def create_app(config, auth=None):
                                events=ap_access.recent(timestamp()), prefill_mac=prefill_mac,
                                prefill_name=prefill_name)
 
+    def ap_delete_preview(mac, name):
+        mac = normalize_mac(mac)
+        name = name.strip()
+        if not name or len(name) > 100:
+            raise ValueError("機器名を確認してください")
+        if mac in PROTECTED:
+            raise ValueError("管理機器は削除できません")
+        if set(config.ap_sources) != set(AP_MODELS):
+            raise ValueError("自動操作は検証済みの2台に限定しています")
+        with store.connection() as db:
+            last = db.execute("SELECT COALESCE(MAX(id),0) FROM ap_jobs WHERE mac=?", (mac,)).fetchone()[0]
+        signer = URLSafeTimedSerializer(app.secret_key, salt="ap-delete-v1")
+        confirmation = signer.dumps({"csrf": session["_csrf"], "mac": mac, "name": name, "last": last})
+        return render_template("ap_delete.html", mac=mac, name=name, confirmation=confirmation)
+
+    def ap_queued():
+        flash("AP処理を待機列に追加しました。専用サービスで実行します。画面を更新して結果を確認してください。", "success")
+
     @app.post("/ap-access/request")
     def ap_request():
         try:
             desired = request.form.get("desired")
             if desired not in {"0", "1"}:
-                raise ValueError("希望状態が無効です")
-            ap_access.set_request(request.form.get("mac", ""), request.form.get("name", ""),
-                                  int(desired), timestamp())
+                raise ValueError("操作が無効です")
+            mac = request.form.get("mac", "")
+            name = request.form.get("name", "")
+            if set(config.ap_sources) == set(AP_MODELS):
+                if desired == "0":
+                    return ap_delete_preview(mac, name)
+                ap_jobs.submit(mac, name, 1)
+                ap_queued()
+            else:
+                ap_access.set_request(mac, name, int(desired), timestamp())
+                flash("希望状態を保存しました。APの設定は変更していません。", "success")
+        except ValueError as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("ap_management"), code=303)
+
+    @app.post("/ap-access/delete")
+    def ap_delete():
+        signer = URLSafeTimedSerializer(app.secret_key, salt="ap-delete-v1")
+        try:
+            data = signer.loads(request.form.get("confirmation", ""), max_age=300)
+        except BadSignature:
+            flash("削除確認の有効期限が切れたか、内容が無効です。選び直してください。", "error")
+            return redirect(url_for("ap_management"), code=303)
+        if data["csrf"] != session["_csrf"]:
+            abort(400)
+        try:
+            ap_jobs.submit(data["mac"], data["name"], 0, expected_job_id=data["last"])
         except ValueError as exc:
             flash(str(exc), "error")
         else:
-            flash("希望状態を保存しました。APの設定は変更していません。", "success")
+            ap_queued()
         return redirect(url_for("ap_management"), code=303)
 
     @app.post("/ap-access/apply")
     def ap_apply():
         try:
             mac = request.form.get("mac") or None
-            if mac is None and request.form.get("action") != "refresh":
-                raise ValueError("申請を選択してください")
-            ap_jobs.enqueue(mac)
+            if mac is None:
+                if request.form.get("action") != "refresh":
+                    raise ValueError("申請を選択してください")
+                ap_jobs.enqueue()
+            else:
+                mac = normalize_mac(mac)
+                with store.connection() as db:
+                    row = db.execute("SELECT * FROM ap_requests WHERE mac=?", (mac,)).fetchone()
+                if row is None:
+                    raise ValueError("申請を先に保存してください")
+                displayed = request.form.get("desired")
+                if displayed is not None and displayed != str(row["desired"]):
+                    raise ValueError("申請内容が変わりました。画面を更新してください")
+                if row["desired"] == 0:
+                    return ap_delete_preview(mac, row["name"])
+                ap_jobs.enqueue(mac, expected_desired=1)
         except ValueError as exc:
             flash(str(exc), "error")
         else:
-            flash("AP処理を待機列に追加しました。専用サービスで実行します。画面を更新して結果を確認してください。", "success")
+            ap_queued()
         return redirect(url_for("ap_management"), code=303)
 
     @app.post("/ap-access/cancel")
