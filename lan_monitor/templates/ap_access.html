@@ -10,13 +10,15 @@
   <form method="post" action="{{ url_for('ap_request') }}" class="filters" {% if automation_supported %}id="ap-direct-form"{% endif %}>
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
     <label>MACアドレス<input name="mac" required maxlength="17" placeholder="00:11:22:33:44:55" value="{{ prefill_mac }}"></label>
-    <label>機器名<input name="name" required maxlength="100" value="{{ prefill_name }}"></label>
+    <label>機器名（任意）<input name="name" maxlength="100" placeholder="空欄なら自動取得" value="{{ prefill_name }}"></label>
     <label>操作<select name="desired"><option value="1">両APに登録</option><option value="0">両APから削除</option></select></label>
     <button class="button primary" type="submit">{{ "登録実行" if automation_supported else "申請を保存" }}</button>
   </form>
+  <p class="sub">機器名が空欄の場合は既存の機器情報から自動設定し、特定できない場合も名称不明として登録します。</p>
   {% if automation_supported %}<p class="sub">登録は1回の操作で実行待ちになります。削除のみ確認が必要です。無線接続が一時切断される場合があります。</p>{% endif %}
 </section>
 {% if automation_supported %}
+{% set mobile = false %}{% include "ap_candidates.html" %}
 <section class="panel">
   <h2>MACアクセス制限管理</h2>
   <p>登録リストは保持します。解除中もWi-Fiパスワード認証は必要です。表示は実機の最終取得結果です。</p>

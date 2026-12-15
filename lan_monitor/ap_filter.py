@@ -151,8 +151,11 @@ class FilterJobs:
                     self.filter_backup(job, ip, values)
                 with self.store.connection(write=True) as db:
                     minutes = db.execute("SELECT minutes FROM ap_filter_jobs WHERE job_id=?", (job["id"],)).fetchone()[0]
+                    started = int(time.time())
                     db.execute("INSERT INTO ap_filter_window VALUES(1,?,'active')",
-                               (int(time.time()) + minutes * 60 if minutes else None,))
+                               (started + minutes * 60 if minutes else None,))
+                    db.execute("INSERT INTO ap_release_periods(id,started_at) VALUES(?,?)",
+                               (job["id"], started))
                 armed = True
             for ip, client in clients.items():
                 try:
@@ -192,6 +195,7 @@ class FilterJobs:
                     db.execute("INSERT INTO ap_filter_window VALUES(1,NULL,'failed') ON CONFLICT(id) DO UPDATE SET state='failed'")
                 else:
                     db.execute("DELETE FROM ap_filter_window WHERE id=1")
+                    db.execute("UPDATE ap_release_periods SET ended_at=? WHERE ended_at IS NULL", (int(time.time()),))
             elif error and armed:
                 # New read-first recovery, not a replay of the disable POST.
                 db.execute("UPDATE ap_filter_window SET deadline=?,state='active' WHERE id=1", (int(time.time()),))

@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 
-from .ap_access import AP_SCHEMA
+from .ap_access import AP_SCHEMA, migrate_release_history
 from .buffalo import SCHEMA as AP_JOB_SCHEMA
 from .config import InvestigationPolicy
 from .products import specific_names
@@ -263,6 +263,7 @@ class Store:
                         if mode != "wal":
                             raise RuntimeError("SQLite WAL を有効化できません")
                     db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + MDNS_SCHEMA + AP_SCHEMA + AP_JOB_SCHEMA)
+                    migrate_release_history(db)
                     if "priority" not in {column["name"] for column in db.execute("PRAGMA table_info(device_investigations)")}:
                         db.execute("ALTER TABLE device_investigations ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
                     if "last_seen_method" not in {column["name"] for column in db.execute("PRAGMA table_info(devices)")}:

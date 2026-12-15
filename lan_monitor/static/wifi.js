@@ -6,6 +6,8 @@ if (statusPanel) {
   let interacting = false;
   let submitting = false;
   statusPanel.addEventListener("change", () => { interacting = true; });
+  statusPanel.addEventListener("input", () => { interacting = true; });
+  statusPanel.addEventListener("focusin", (event) => { if (event.target.matches("input:not([type=hidden]), select")) interacting = true; });
   statusPanel.addEventListener("submit", () => { submitting = true; });
   if (delay > 0) {
     window.setTimeout(() => {
