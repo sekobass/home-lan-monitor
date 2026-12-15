@@ -234,7 +234,7 @@ class Jobs:
             db.execute("INSERT INTO ap_jobs(mac,desired,state,created_at) VALUES(?,?,'queued',?)",
                        (mac, desired, int(time.time())))
 
-    def submit(self, mac, name, desired):
+    def submit(self, mac, name, desired, expected_job_id=None):
         """Persist the request and queue exactly one job atomically."""
         from .ap_access import ApAccess
         if set(self.sources) != set(AP_MODELS):
@@ -248,6 +248,10 @@ class Jobs:
         with self.store.connection(write=True) as db:
             if db.execute("SELECT 1 FROM ap_jobs WHERE state IN ('queued','running')").fetchone():
                 raise ValueError("AP処理が実行中または待機中です")
+            if expected_job_id is not None:
+                last = db.execute("SELECT COALESCE(MAX(id),0) FROM ap_jobs WHERE mac=?", (mac,)).fetchone()[0]
+                if last != expected_job_id:
+                    raise ValueError("確認後に操作履歴が変わりました。削除を選び直してください")
             ApAccess.save_request(db, mac, name, desired, now)
             db.execute("INSERT INTO ap_jobs(mac,desired,state,created_at) VALUES(?,?,'queued',?)",
                        (mac, desired, now))
