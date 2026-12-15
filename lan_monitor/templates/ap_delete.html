@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}AP登録削除の確認 | 自宅LAN監視{% endblock %}
+{% block content %}
+<section class="panel form-panel">
+  <h1>AP登録削除の確認</h1>
+  <p><strong>{{ name }}</strong>（<span class="mono">{{ mac }}</span>）を両APのMAC接続許可リストから削除します。</p>
+  <p>対象機器がWi-Fiに接続できなくなる可能性があります。既存のLAN台帳・検出履歴は削除しません。</p>
+  <p>この画面ではまだAP設定も申請内容も変更していません。</p>
+  <form method="post" action="{{ url_for('ap_delete') }}" class="actions">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="confirmation" value="{{ confirmation }}">
+    <button class="button danger" type="submit">両APから削除する</button>
+    <a class="button" href="{{ url_for('ap_management') }}">キャンセル</a>
+  </form>
+</section>
+{% endblock %}
