@@ -221,6 +221,7 @@
               {% endif %}
               {{ acquired_field('備考', values.notes) }}
             </dl>
+            <p><a class="button" href="{{ url_for('ap_management', mac=row.mac) }}">AP登録・削除申請</a></p>
             {% if not row.online and not row.approved %}
             <form method="post" action="{{ url_for('delete_devices', **filters) }}" class="actions">
               <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
