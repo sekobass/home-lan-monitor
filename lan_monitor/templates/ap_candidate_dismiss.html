@@ -1,0 +1,16 @@
+{% extends "wifi_base.html" if mobile else "base.html" %}
+{% block title %}未登録機器の削除確認{% endblock %}
+{% block content %}
+<section class="panel{{ ' wifi-panel' if mobile else '' }}">
+<h1>未登録機器の削除確認</h1>
+<p><strong>{{ item.name }}</strong>（{{ item.mac }}）を候補一覧から削除します。</p>
+<p>現在までの解除期間の候補を非表示にします。次の解除期間に再認証した場合は再表示されます。APの登録リスト・LAN台帳・元の接続ログは変更しません。</p>
+<form method="post" action="{{ url_for('ap_candidate_dismiss') }}" class="actions">
+<input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+{% if mobile %}<input type="hidden" name="view" value="mobile">{% endif %}
+<input type="hidden" name="confirmation" value="{{ confirmation }}">
+<button class="button danger{{ ' wifi-action' if mobile else '' }}" type="submit">一覧から削除する</button>
+<a class="button{{ ' wifi-action' if mobile else '' }}" href="{{ url_for('wifi_mobile' if mobile else 'ap_management') }}">キャンセル</a>
+</form>
+</section>
+{% endblock %}
