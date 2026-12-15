@@ -366,7 +366,7 @@ def create_app(config, auth=None):
         reported = store.reported_name(mac)
         profile = store.mdns_profile(mac) or {}
         _, evidence = store.investigation_data(mac)
-        identity, label, _, _ = combined_information(profile, reported, evidence.get(mac, ()), row["vendor"] if row else None)
+        identity, label, _, _ = combined_information(profile, reported, evidence.get(mac, ()), row["vendor"] if row else UNKNOWN)
         fallback = "名称不明 (" + mac.upper() + ")"
         values = [row["name"] if row else None, prior["name"] if prior else None,
                   label["name"] if label else None, identity.get("name"), identity.get("model")]
@@ -443,6 +443,7 @@ def create_app(config, auth=None):
         return render_template("ap_access.html", sources=ap_access.sources,
                                jobs=jobs, snapshots=snapshots, diff=diff,
                                filter_states=filter_states, filter_window=filter_window,
+                               candidates=ap_candidates(snapshots), candidates_known=set(snapshots) == set(AP_MODELS),
                                automation_supported=set(config.ap_sources) == set(AP_MODELS),
                                requests=items, confirmations=confirmations,
                                events=ap_access.recent(timestamp()), prefill_mac=prefill_mac,
