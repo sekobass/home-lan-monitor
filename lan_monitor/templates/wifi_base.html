@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="自宅Wi-Fi">
+<title>{% block title %}自宅Wi-Fi管理{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='wifi.css') }}">
+<link rel="icon" href="{{ url_for('static', filename='wifi.svg') }}" type="image/svg+xml">
+<script src="{{ url_for('static', filename='wifi.js') }}" defer></script>
+</head>
+<body class="wifi-body">
+<header class="wifi-header">
+  <a class="wifi-brand" href="{{ url_for('wifi_mobile') }}"><img src="{{ url_for('static', filename='wifi.svg') }}" alt="" width="32" height="32">自宅Wi-Fi管理</a>
+  {% if session.get('authenticated') %}
+  <form method="post" action="{{ url_for('logout') }}">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="view" value="mobile">
+    <button class="wifi-logout" type="submit">ログアウト</button>
+  </form>
+  {% endif %}
+</header>
+<main class="wifi-main" id="main">
+  {% for category, message in get_flashed_messages(with_categories=true) %}
+    <p class="flash {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</p>
+  {% endfor %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>
