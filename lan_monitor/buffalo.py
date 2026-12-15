@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from .ap_access import normalize_mac
+from .ap_filter import SCHEMA as FILTER_SCHEMA, FilterJobs, read_filter, filter_payload, ApError
 
 AP_MODELS = {"192.168.3.16": "WSR-1166DHPL2", "192.168.3.17": "WSR-1166DHPL"}
 PROTECTED = frozenset(("c4:3c:ea:e6:c8:40", "58:27:8c:28:d5:18",
@@ -34,11 +35,7 @@ CREATE TABLE IF NOT EXISTS ap_job_backups (
  job_id INTEGER NOT NULL REFERENCES ap_jobs(id), source_ip TEXT NOT NULL,
  checked_at INTEGER NOT NULL, macs TEXT NOT NULL, PRIMARY KEY(job_id,source_ip)
 );
-"""
-class ApError(Exception):
-    pass
-
-
+""" + FILTER_SCHEMA
 class Form(HTMLParser):
     def __init__(self, text):
         super().__init__()
@@ -208,8 +205,24 @@ class Buffalo:
             pass  # Unknown result: only read/verify, never repeat POST.
         return self.page(recovery=True)
 
+    def filter_page(self):
+        text = self.get("mac.html")
+        read_filter(text)
+        return text
 
-class Jobs:
+    def change_filter(self, text, enabled):
+        data, params = filter_payload(text, enabled)
+        try:
+            self.session.post(self.base + "mac.html", data=data, params=params,
+                              headers={"Referer": self.base + "mac.html", "Origin": self.base.rstrip("/")},
+                              timeout=20, allow_redirects=False)
+        except requests.RequestException:
+            pass  # Only read and verify after an uncertain POST.
+        macs = read_list(self.page(recovery=True))
+        return self.filter_page(), macs
+
+
+class Jobs(FilterJobs):
     def __init__(self, store, sources):
         self.store, self.sources = store, tuple(sources)
 
@@ -264,6 +277,7 @@ class Jobs:
 
     def claim(self):
         with self.store.connection(write=True) as db:
+            self.schedule_restore(db)
             row = db.execute("SELECT * FROM ap_jobs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
             if row:
                 if int(time.time()) - row['created_at'] > 300:
@@ -286,6 +300,9 @@ class Jobs:
                        (ip, int(time.time()), json.dumps(values)))
 
     def run(self, job, clients):
+        if job["mac"] is None and job["desired"] is not None:
+            self.run_filter(job, clients)
+            return
         mac, desired = job["mac"], job["desired"]
         detail = []
         try:
@@ -305,7 +322,11 @@ class Jobs:
                         db.execute("INSERT INTO ap_job_backups VALUES(?,?,?,?)",
                                    (job["id"], ip, int(time.time()), json.dumps(values)))
             if mac is None:
-                self.finish(job, "done", "両AP一覧取得完了")
+                for ip, client in clients.items():
+                    with self.store.connection(write=True) as db:
+                        db.execute("DELETE FROM ap_filter_states WHERE source_ip=?", (ip,))
+                    self.filter_snapshot(ip, read_filter(client.filter_page()))
+                self.finish(job, "done", "両AP一覧・制限状態取得完了")
                 return
             for ip, client in clients.items():
                 with self.store.connection() as db:
@@ -365,6 +386,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # A stopped worker may have sent a POST: no automatic replay.
         with store.connection(write=True) as db:
+            jobs.interrupted_filter(db)
             interrupted = db.execute("UPDATE ap_jobs SET state='failed',finished_at=?,detail='処理中断。自動再送なし。実機一覧を確認してください' WHERE state='running'", (int(time.time()),)).rowcount
             if interrupted:
                 db.execute("INSERT INTO notifications(kind,next_attempt) VALUES('ap_failed',?)", (int(time.time()),))

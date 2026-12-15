@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}アクセス制限解除の確認{% endblock %}
+{% block content %}
+<section class="panel">
+<h1>アクセス制限解除の確認</h1>
+<p>AP16・AP17の2.4GHzと5GHzのMACアクセス制限を解除します。登録リストは削除しません。</p>
+<p>解除中はWi-Fiパスワードを知る未登録端末も接続できます。無線接続が一時切断される場合があります。</p>
+<p><strong>{{ (minutes|string + '分後に自動復旧開始（解除処理開始から）') if minutes else '手動復旧のみ：必ず有効化してください' }}</strong></p>
+<form method="post" action="{{ url_for('ap_filter') }}" class="actions">
+<input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+<input type="hidden" name="confirmation" value="{{ confirmation }}">
+<button class="button danger" type="submit">両APの制限を解除する</button>
+<a class="button" href="{{ url_for('ap_management') }}">キャンセル</a>
+</form>
+</section>
+{% endblock %}

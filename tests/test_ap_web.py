@@ -100,3 +100,33 @@ class ApWebTest(unittest.TestCase):
         response = self.client.post("/ap-access/delete", data={"confirmation": "bad"},
                                     base_url=self.base, environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
         self.assertEqual(response.status_code, 400)
+
+    def test_filter_release_confirmation_and_replay(self):
+        response = self.post("/ap-access/filter", action="disable", minutes="10")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("アクセス制限解除の確認", response.get_data(as_text=True))
+        signed = html.unescape(re.search(r'name="confirmation" value="([^"]+)"',
+                                         response.get_data(as_text=True))[1])
+        self.assertEqual(self.rows("ap_jobs"), [])
+        self.post("/ap-access/filter", confirmation=signed + "x")
+        self.assertEqual(self.rows("ap_jobs"), [])
+        self.assertEqual(self.post("/ap-access/filter", confirmation=signed).status_code, 303)
+        self.assertEqual(self.rows("ap_jobs")[0]["desired"], 0)
+        self.assertEqual(self.rows("ap_filter_jobs")[0]["minutes"], 10)
+        self.post("/ap-access/cancel")
+        self.post("/ap-access/filter", confirmation=signed)
+        self.assertEqual(len(self.rows("ap_jobs")), 1)
+        self.post("/ap-access/filter", action="enable")
+        self.assertEqual(self.rows("ap_jobs")[1]["desired"], 1)
+
+    def test_filter_status_and_invalid_minutes(self):
+        response = self.client.get("/ap-access", base_url=self.base,
+                                   environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("MACアクセス制限管理", response.get_data(as_text=True))
+        for minutes in ("-1", "100", "bad"):
+            self.assertEqual(self.post("/ap-access/filter", action="disable", minutes=minutes).status_code, 303)
+        self.assertEqual(self.rows("ap_jobs"), [])
+        response = self.client.post("/ap-access/filter", data={"action": "enable"},
+                                    base_url=self.base, environ_overrides={"REMOTE_ADDR": "192.168.3.100"})
+        self.assertEqual(response.status_code, 400)
