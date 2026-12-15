@@ -18,6 +18,7 @@ from werkzeug.exceptions import SecurityError
 from werkzeug.security import check_password_hash
 
 from .ap_access import ApAccess, normalize_mac
+from .buffalo import Jobs, AP_MODELS
 from .auth import Auth
 from .investigation import PROTOCOL_LABELS, PROTOCOL_STATES, SOURCE_LABELS, STATE_HELP, STATE_LABELS, combined_information
 from .lan_probe import PORT_LABELS
@@ -186,6 +187,7 @@ def create_app(config, auth=None):
     store = Store(config.database)
     store.initialize()
     ap_access = ApAccess(store, config.ap_sources)
+    ap_jobs = Jobs(store, config.ap_sources)
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=auth.secret_key, TRUSTED_HOSTS=[str(config.host)],
@@ -357,7 +359,14 @@ def create_app(config, auth=None):
             row = store.device(prefill_mac)
             if row is not None:
                 prefill_name = row["name"] or prefill_mac
+        jobs, snapshots = ap_jobs.view()
+        diff = None
+        if set(snapshots) == set(AP_MODELS):
+            a, b = (snapshots[ip][1] for ip in AP_MODELS)
+            diff = (sorted(a - b), sorted(b - a))
         return render_template("ap_access.html", sources=ap_access.sources,
+                               jobs=jobs, snapshots=snapshots, diff=diff,
+                               automation_supported=set(config.ap_sources) == set(AP_MODELS),
                                requests=items, confirmations=confirmations,
                                events=ap_access.recent(timestamp()), prefill_mac=prefill_mac,
                                prefill_name=prefill_name)
@@ -374,6 +383,26 @@ def create_app(config, auth=None):
             flash(str(exc), "error")
         else:
             flash("希望状態を保存しました。APの設定は変更していません。", "success")
+        return redirect(url_for("ap_management"), code=303)
+
+    @app.post("/ap-access/apply")
+    def ap_apply():
+        try:
+            mac = request.form.get("mac") or None
+            if mac is None and request.form.get("action") != "refresh":
+                raise ValueError("申請を選択してください")
+            ap_jobs.enqueue(mac)
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("AP処理を待機列に追加しました。専用サービスで実行します。画面を更新して結果を確認してください。", "success")
+        return redirect(url_for("ap_management"), code=303)
+
+    @app.post("/ap-access/cancel")
+    def ap_cancel():
+        with store.connection(write=True) as db:
+            count = db.execute("UPDATE ap_jobs SET state='cancelled',finished_at=?,detail='実行前に取消' WHERE state='queued'", (timestamp(),)).rowcount
+        flash("待機中の操作を取り消しました。" if count else "待機中の操作はありません。実行中の操作は中止できません。", "info")
         return redirect(url_for("ap_management"), code=303)
 
     @app.post("/ap-access/confirm")
