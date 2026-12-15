@@ -148,26 +148,31 @@ class ApAccess:
         return rows, {(row["mac"], row["source_ip"]): row for row in checks}
 
     def set_request(self, mac, name, desired, now):
+        with self.store.connection(write=True) as db:
+            self.save_request(db, mac, name, desired, now)
+
+    @staticmethod
+    def save_request(db, mac, name, desired, now):
+        """Save a validated request inside the caller's write transaction."""
         mac = normalize_mac(mac)
         name = name.strip()
         if len(name) > 100 or not name or desired not in (0, 1):
             raise ValueError("機器名と登録・削除の指定を確認してください")
-        with self.store.connection(write=True) as db:
-            if db.execute("SELECT 1 FROM ap_jobs WHERE mac=? AND state IN ('queued','running')", (mac,)).fetchone():
-                raise ValueError("AP処理中の申請は変更できません")
-            prior = db.execute("SELECT * FROM ap_requests WHERE mac=?", (mac,)).fetchone()
-            if prior is None:
-                if db.execute("SELECT COUNT(*) FROM ap_requests").fetchone()[0] >= 4096:
-                    raise ValueError("登録件数の上限に達しました")
-                db.execute("INSERT INTO ap_requests VALUES (?,?,?,?)", (mac, name, desired, now))
-            elif prior["desired"] != desired or prior["name"] != name:
-                db.execute("UPDATE ap_requests SET name=?,desired=?,changed_at=? WHERE mac=?", (name, desired, now, mac))
-                if prior["desired"] != desired:
-                    db.execute("DELETE FROM ap_confirmations WHERE mac=?", (mac,))
-            else:
-                return
-            db.execute("INSERT INTO ap_request_history(mac,action,changed_at) VALUES (?,?,?)",
-                       (mac, "request_add" if desired else "request_remove", now))
+        if db.execute("SELECT 1 FROM ap_jobs WHERE mac=? AND state IN ('queued','running')", (mac,)).fetchone():
+            raise ValueError("AP処理中の申請は変更できません")
+        prior = db.execute("SELECT * FROM ap_requests WHERE mac=?", (mac,)).fetchone()
+        if prior is None:
+            if db.execute("SELECT COUNT(*) FROM ap_requests").fetchone()[0] >= 4096:
+                raise ValueError("登録件数の上限に達しました")
+            db.execute("INSERT INTO ap_requests VALUES (?,?,?,?)", (mac, name, desired, now))
+        elif prior["desired"] != desired or prior["name"] != name:
+            db.execute("UPDATE ap_requests SET name=?,desired=?,changed_at=? WHERE mac=?", (name, desired, now, mac))
+            if prior["desired"] != desired:
+                db.execute("DELETE FROM ap_confirmations WHERE mac=?", (mac,))
+        else:
+            return
+        db.execute("INSERT INTO ap_request_history(mac,action,changed_at) VALUES (?,?,?)",
+                   (mac, "request_add" if desired else "request_remove", now))
 
     def confirm(self, mac, source, present, now):
         mac = normalize_mac(mac)

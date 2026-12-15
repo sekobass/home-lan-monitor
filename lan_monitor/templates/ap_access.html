@@ -2,17 +2,18 @@
 {% block title %}AP接続管理 | 自宅LAN監視{% endblock %}
 {% block content %}
 <h1>AP接続管理</h1>
-<p>LANモニターの承認とBUFFALOの接続許可は別です。希望状態を保存しただけではAPは変更されません。実機反映ボタンで両APを順番に変更します。</p>
+<p>LANモニターの承認とBUFFALOの接続許可は別です。{% if automation_supported %}登録実行で両APを順番に変更します。削除時は確認画面が開きます。{% else %}希望状態の保存のみ行います。{% endif %}</p>
 {% if not sources %}<p class="flash info">設定ファイルの [ap] sources に受信対象APを指定してください。</p>{% endif %}
 <section class="panel">
-  <h2>MACアドレスの手動登録・削除申請</h2>
-  <form method="post" action="{{ url_for('ap_request') }}" class="filters">
+  <h2>MACアドレスの登録・削除</h2>
+  <form method="post" action="{{ url_for('ap_request') }}" class="filters" {% if automation_supported %}id="ap-direct-form"{% endif %}>
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
     <label>MACアドレス<input name="mac" required maxlength="17" placeholder="00:11:22:33:44:55" value="{{ prefill_mac }}"></label>
     <label>機器名<input name="name" required maxlength="100" value="{{ prefill_name }}"></label>
-    <label>希望状態<select name="desired"><option value="1">両APに登録</option><option value="0">両APから削除</option></select></label>
-    <button class="button primary" type="submit">申請を保存</button>
+    <label>操作<select name="desired"><option value="1">両APに登録</option><option value="0">両APから削除</option></select></label>
+    <button class="button primary" type="submit">{{ "登録実行" if automation_supported else "申請を保存" }}</button>
   </form>
+  {% if automation_supported %}<p class="sub">登録は1回の操作で実行待ちになります。削除のみ確認が必要です。無線接続が一時切断される場合があります。</p>{% endif %}
 </section>
 {% if automation_supported %}
 <section class="panel">
@@ -31,7 +32,7 @@
   {% if diff is not none %}
     <p>AP16のみ（{{ diff[0]|length }}件）：{{ diff[0]|join(' / ') or 'なし' }}</p>
     <p>AP17のみ（{{ diff[1]|length }}件）：{{ diff[1]|join(' / ') or 'なし' }}</p>
-    <p class="sub">差分は自動で削除・統合しません。対象MACの登録申請を作成し、個別に反映してください。</p>
+    <p class="sub">差分は自動で削除・統合しません。対象MACを上のフォームから個別に登録してください。</p>
   {% endif %}
 </section>
 <section class="panel">
@@ -60,8 +61,9 @@
   <form method="post" action="{{ url_for('ap_apply') }}" class="actions">
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
     <input type="hidden" name="mac" value="{{ item.mac }}">
+    <input type="hidden" name="desired" value="{{ item.desired }}">
     <button class="button {{ 'primary' if item.desired else '' }}" type="submit">{{ '両APへ登録・不足分を同期' if item.desired else '両APから削除' }}</button>
-    <span class="sub">クリックで実機変更を申請します。無線接続が一時切断される場合があります。</span>
+    <span class="sub">既存申請の反映・不足分の同期用です。結果が不明な場合は先に登録一覧を取得してください。</span>
   </form>
   {% endif %}
   {% for source in sources %}
