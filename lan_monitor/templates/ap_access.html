@@ -84,7 +84,7 @@
     <div><strong>#{{ job.id }} {{ {'queued':'待機中','running':'実行中','done':'確認完了','failed':'要確認','cancelled':'取消'}.get(job.state,job.state) }}</strong>
       <span class="sub">{{ job.created_at|datetime }} JST</span>
       <p>{{ job.mac or ('一覧取得' if job.desired is none else ('制限有効化' if job.desired == 1 else '制限解除')) }} {{ ('登録' if job.desired == 1 else '削除') if job.mac else '' }} {{ job.detail }}</p>
-      {% if job.state == 'queued' and (job.mac or job.desired is none) %}
+      {% if job.state == 'queued' and (job.mac or job.desired is none or job.desired == 0) %}
       <form method="post" action="{{ url_for('ap_cancel') }}">
         <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
         <button name="job_id" value="{{ job.id }}" type="submit" class="button">#{{ job.id }} を取消</button>
