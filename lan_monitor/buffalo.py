@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 from datetime import datetime
 from html.parser import HTMLParser
@@ -26,8 +27,12 @@ CREATE TABLE IF NOT EXISTS ap_jobs (
  id INTEGER PRIMARY KEY, mac TEXT, desired INTEGER, state TEXT NOT NULL,
  created_at INTEGER NOT NULL, finished_at INTEGER, detail TEXT NOT NULL DEFAULT ''
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ap_one_active ON ap_jobs((1))
- WHERE state IN ('queued','running');
+-- Migrate the legacy one-active-job index without dropping any rows.
+DROP INDEX IF EXISTS ap_one_active;
+CREATE UNIQUE INDEX IF NOT EXISTS ap_one_running ON ap_jobs((1))
+ WHERE state='running';
+CREATE UNIQUE INDEX IF NOT EXISTS ap_one_pending_mac ON ap_jobs(mac)
+ WHERE mac IS NOT NULL AND state IN ('queued','running');
 CREATE TABLE IF NOT EXISTS ap_snapshots (
  source_ip TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, macs TEXT NOT NULL
 );
@@ -222,16 +227,30 @@ class Buffalo:
         return self.filter_page(), macs
 
 
+QUEUE_LIMIT = 50
+COOLDOWN_SECONDS = 30
+
+
 class Jobs(FilterJobs):
     def __init__(self, store, sources):
         self.store, self.sources = store, tuple(sources)
+
+    @staticmethod
+    def check_queue(db, mac):
+        if mac is not None and db.execute("SELECT COUNT(*) FROM ap_jobs WHERE state='queued' AND mac IS NOT NULL").fetchone()[0] >= QUEUE_LIMIT:
+            raise ValueError("AP待機件数の上限（50件）に達しました")
+        if db.execute("SELECT 1 FROM ap_jobs WHERE state IN ('queued','running') AND mac IS NULL AND desired IS NOT NULL").fetchone():
+            raise ValueError("アクセス制限変更中または待機中です")
+        if db.execute("SELECT 1 FROM ap_jobs WHERE state IN ('queued','running') AND mac IS ?", (mac,)).fetchone():
+            raise ValueError("同じ対象のAP処理が実行中または待機中です")
 
     def enqueue(self, mac=None, expected_desired=None):
         if set(self.sources) != set(AP_MODELS):
             raise ValueError("自動操作は検証済みの2台に限定しています")
         with self.store.connection(write=True) as db:
-            if db.execute("SELECT 1 FROM ap_jobs WHERE state IN ('queued','running')").fetchone():
-                raise ValueError("AP処理が実行中または待機中です")
+            if mac is not None:
+                mac = normalize_mac(mac)
+            self.check_queue(db, mac)
             if mac is not None:
                 mac = normalize_mac(mac)
                 row = db.execute("SELECT desired FROM ap_requests WHERE mac=?", (mac,)).fetchone()
@@ -259,8 +278,7 @@ class Jobs(FilterJobs):
             raise ValueError("管理機器は削除できません")
         now = int(time.time())
         with self.store.connection(write=True) as db:
-            if db.execute("SELECT 1 FROM ap_jobs WHERE state IN ('queued','running')").fetchone():
-                raise ValueError("AP処理が実行中または待機中です")
+            self.check_queue(db, mac)
             if expected_job_id is not None:
                 last = db.execute("SELECT COALESCE(MAX(id),0) FROM ap_jobs WHERE mac=?", (mac,)).fetchone()[0]
                 if last != expected_job_id:
@@ -271,20 +289,56 @@ class Jobs(FilterJobs):
 
     def view(self):
         with self.store.connection() as db:
-            jobs = db.execute("SELECT * FROM ap_jobs ORDER BY id DESC LIMIT 30").fetchall()
+            jobs = db.execute("""SELECT * FROM ap_jobs WHERE state IN ('queued','running')
+                OR id IN (SELECT id FROM ap_jobs ORDER BY id DESC LIMIT 30)
+                ORDER BY id DESC""").fetchall()
             rows = db.execute("SELECT * FROM ap_snapshots").fetchall()
         return jobs, {r["source_ip"]: (r["checked_at"], set(json.loads(r["macs"]))) for r in rows}
 
+    @staticmethod
+    def paused(db):
+        last = db.execute("""SELECT state FROM ap_jobs
+            WHERE state='failed' OR (state='done' AND mac IS NULL AND desired IS NULL)
+            ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT 1""").fetchone()
+        return bool(last and last["state"] == "failed")
+
     def claim(self):
+        # Idle polling must not compete for SQLite's single writer lock.
+        with self.store.connection() as db:
+            pending = db.execute("SELECT 1 FROM ap_jobs WHERE state='queued'").fetchone()
+            restore = db.execute("SELECT 1 FROM ap_filter_window WHERE id=1 AND state='active' AND deadline<=?", (int(time.time()),)).fetchone()
+            if not pending and not restore:
+                return None
         with self.store.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM ap_jobs WHERE state='running'").fetchone():
+                return None
             self.schedule_restore(db)
-            row = db.execute("SELECT * FROM ap_jobs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
+            if self.paused(db):
+                row = db.execute("""SELECT * FROM ap_jobs WHERE state='queued'
+                    AND mac IS NULL AND (desired IS NULL OR desired=1)
+                    ORDER BY CASE WHEN desired=1 THEN 0 ELSE 1 END,id LIMIT 1""").fetchone()
+            else:
+                row = db.execute("SELECT * FROM ap_jobs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
             if row:
-                if int(time.time()) - row['created_at'] > 300:
-                    db.execute("UPDATE ap_jobs SET state='cancelled',finished_at=?,detail='待機期限切れ。再申請してください' WHERE id=?", (int(time.time()),row['id']))
+                now = int(time.time())
+                if row["mac"] is None and now - row["created_at"] > 300:
+                    db.execute("UPDATE ap_jobs SET state='cancelled',finished_at=?,detail='待機期限切れ。再申請してください' WHERE id=?", (now,row["id"]))
                     return None
+                if row["mac"] is not None or (row["mac"] is None and row["desired"] == 0):
+                    previous = db.execute("SELECT MAX(finished_at) FROM ap_jobs WHERE desired IS NOT NULL AND state IN ('done','failed')").fetchone()[0]
+                    if previous is not None and now < previous + COOLDOWN_SECONDS:
+                        return None
                 db.execute("UPDATE ap_jobs SET state='running' WHERE id=?", (row["id"],))
             return row
+
+    def recover_interrupted(self):
+        with self.store.connection(write=True) as db:
+            if not db.execute("SELECT 1 FROM ap_jobs WHERE state='running'").fetchone():
+                return
+            self.interrupted_filter(db)
+            db.execute("DELETE FROM ap_snapshots")
+            db.execute("UPDATE ap_jobs SET state='failed',finished_at=?,detail='処理中断。自動再送なし。実機一覧を確認してください' WHERE state='running'", (int(time.time()),))
+            db.execute("INSERT INTO notifications(kind,next_attempt) VALUES('ap_failed',?)", (int(time.time()),))
 
     def finish(self, job, state, detail):
         now = int(time.time())
@@ -367,7 +421,7 @@ class Jobs(FilterJobs):
 
 def main():
     from .config import Config
-    from .store import Store
+    from .store import Store, db_busy
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
@@ -384,23 +438,29 @@ def main():
     jobs = Jobs(store, config.ap_sources)
     with config.database.with_name("ap-worker.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # A stopped worker may have sent a POST: no automatic replay.
-        with store.connection(write=True) as db:
-            jobs.interrupted_filter(db)
-            interrupted = db.execute("UPDATE ap_jobs SET state='failed',finished_at=?,detail='処理中断。自動再送なし。実機一覧を確認してください' WHERE state='running'", (int(time.time()),)).rowcount
-            if interrupted:
-                db.execute("INSERT INTO notifications(kind,next_attempt) VALUES('ap_failed',?)", (int(time.time()),))
         logging.info("AP専用処理サービス起動")
+        recover = True
         while True:
-            job = jobs.claim()
-            if job:
+            try:
+                if recover:
+                    jobs.recover_interrupted()
+                    recover = False
+                job = jobs.claim()
+                if not job:
+                    time.sleep(2)
+                    continue
+                recover = True
                 clients = {ip: Buffalo(ip, password) for ip, password in passwords.items()}
                 try:
                     jobs.run(job, clients)
+                    recover = False
                 finally:
                     for client in clients.values():
                         client.session.close()
-            else:
+            except sqlite3.OperationalError as exc:
+                if not db_busy(exc):
+                    raise
+                logging.warning("AP処理 SQLite ロック。DB復旧確認まで実機操作を停止（自動再送なし）")
                 time.sleep(2)
 
 

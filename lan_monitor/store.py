@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -14,6 +15,14 @@ from .buffalo import SCHEMA as AP_JOB_SCHEMA
 from .config import InvestigationPolicy
 from .products import specific_names
 from .scanner import UNKNOWN
+
+LOGGER = logging.getLogger(__name__)
+DB_LOCK_TIMEOUT = 30
+
+def db_busy(exc):
+    return (isinstance(exc, sqlite3.OperationalError) and
+            ((getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+             or "database is locked" in str(exc) or "database table is locked" in str(exc)))
 
 DETECTED_ARP = "arp"
 DETECTED_AUXILIARY = "tcp_neigh"
@@ -229,12 +238,30 @@ class Store:
 
     @contextmanager
     def connection(self, write=False):
-        db = sqlite3.connect(self.path, timeout=5)
+        db = sqlite3.connect(self.path, timeout=DB_LOCK_TIMEOUT)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys = ON")
             if write:
-                db.execute("BEGIN IMMEDIATE")
+                started = time.monotonic()
+                deadline = started + DB_LOCK_TIMEOUT
+                # Retry lock acquisition only, never the transaction body.
+                while True:
+                    remaining = deadline - time.monotonic()
+                    db.execute(f"PRAGMA busy_timeout = {max(1, int(min(5, remaining) * 1000))}")
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not db_busy(exc) or time.monotonic() >= deadline:
+                            if db_busy(exc):
+                                LOGGER.warning("SQLite 書込ロック取得失敗: %.1f秒", time.monotonic() - started)
+                            raise
+                        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+                waited = time.monotonic() - started
+                if waited >= 1:
+                    LOGGER.warning("SQLite 書込ロック待機: %.1f秒", waited)
+                db.execute(f"PRAGMA busy_timeout = {DB_LOCK_TIMEOUT * 1000}")
             with db:
                 yield db
         finally:

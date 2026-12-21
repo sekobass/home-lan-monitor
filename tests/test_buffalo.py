@@ -184,3 +184,57 @@ class BuffaloTest(unittest.TestCase):
         self.jobs.run(self.jobs.claim(), dict(zip(IPS, (first, second))))
         self.assertEqual(self.jobs.view()[0][0]["state"], "done")
         self.assertEqual((first.writes, second.writes), (0, 0))
+
+    def test_fifo_cooldown_and_persistence(self):
+        with patch("lan_monitor.buffalo.time.time", return_value=1000):
+            self.jobs.submit(A, "A", 1)
+            self.jobs.submit(B, "B", 0)
+            with self.assertRaises(ValueError):
+                self.jobs.submit(A, "A", 0)
+            job = self.jobs.claim()
+            self.assertEqual(job["mac"], A)
+            self.assertIsNone(self.jobs.claim())
+            self.jobs.run(job, {ip: FakeAp([B]) for ip in IPS})
+            self.assertIsNone(self.jobs.claim())
+        self.jobs = Jobs(self.store, IPS)
+        with patch("lan_monitor.buffalo.time.time", return_value=1029):
+            self.assertIsNone(self.jobs.claim())
+        with patch("lan_monitor.buffalo.time.time", return_value=1500):
+            job = self.jobs.claim()
+            self.assertEqual(job["mac"], B)
+            self.assertEqual(job["desired"], 0)
+
+    def test_failure_pauses_fifo_until_explicit_refresh(self):
+        with patch("lan_monitor.buffalo.time.time", return_value=1000):
+            self.jobs.submit(A, "A", 1)
+            self.jobs.submit(B, "B", 0)
+            self.jobs.run(self.jobs.claim(), {ip: FakeAp([B], fail=True) for ip in IPS})
+            self.assertIsNone(self.jobs.claim())
+            self.jobs.enqueue()
+            refresh = self.jobs.claim()
+            self.assertIsNone(refresh["mac"])
+            self.assertIsNone(refresh["desired"])
+            self.jobs.run(refresh, {ip: FakeAp([B]) for ip in IPS})
+        with patch("lan_monitor.buffalo.time.time", return_value=1030):
+            self.assertEqual(self.jobs.claim()["mac"], B)
+
+    def test_interruption_never_replays(self):
+        self.jobs.submit(A, "A", 1)
+        self.jobs.submit(B, "B", 0)
+        self.assertEqual(self.jobs.claim()["mac"], A)
+        self.jobs.recover_interrupted()
+        self.jobs.recover_interrupted()
+        self.assertIsNone(self.jobs.claim())
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT state FROM ap_jobs WHERE mac=?", (A,)).fetchone()[0], "failed")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notifications WHERE kind='ap_failed'").fetchone()[0], 1)
+
+    def test_legacy_unique_index_migrates_without_losing_jobs(self):
+        with self.store.connection(write=True) as db:
+            db.execute("CREATE UNIQUE INDEX ap_one_active ON ap_jobs((1)) WHERE state IN ('queued','running')")
+        self.jobs.submit(A, "A", 1)
+        self.store.initialize()
+        self.jobs.submit(B, "B", 0)
+        self.assertEqual([row["mac"] for row in reversed(self.jobs.view()[0])], [A, B])
+        self.assertEqual(self.jobs.claim()["mac"], A)
+        self.assertIsNone(self.jobs.claim())

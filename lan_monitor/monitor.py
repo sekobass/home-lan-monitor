@@ -4,6 +4,7 @@ import base64
 import fcntl
 import logging
 import signal
+import sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
 from http.client import HTTPException
@@ -14,7 +15,7 @@ from .investigation import Investigator
 from .mdns import DiscoveryError, discover
 from .presence import AuxiliaryPresence
 from .scanner import ScanError, scan
-from .store import Store, timestamp
+from .store import Store, timestamp, db_busy
 
 LOGGER = logging.getLogger(__name__)
 
@@ -156,8 +157,19 @@ class Monitor:
             )
             try:
                 with investigator as self.investigator:
+                    recover = False
                     while not stop.is_set():
-                        if not self.tick():
+                        try:
+                            if recover:
+                                self.store.begin_monitor(self.clock(), self.notifications.enabled)
+                                recover = False
+                            if not self.tick():
+                                stop.wait(2)
+                        except sqlite3.OperationalError as exc:
+                            if not db_busy(exc):
+                                raise
+                            recover = True
+                            LOGGER.warning("LAN監視 SQLite ロック。次回に新規スキャンで復旧します")
                             stop.wait(2)
             finally:
                 self.investigator = None

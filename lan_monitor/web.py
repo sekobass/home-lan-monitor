@@ -477,7 +477,12 @@ def create_app(config, auth=None):
             a, b = (snapshots[ip][1] for ip in AP_MODELS)
             diff = (sorted(a - b), sorted(b - a))
         candidates, periods = ap_candidates(snapshots)
-        return render_template("ap_access.html", sources=ap_access.sources,
+        with store.connection() as db:
+            approved = {r["mac"] for r in db.execute("SELECT mac FROM devices WHERE approved=1")}
+            queue_paused = ap_jobs.paused(db)
+        approval_diff = {ip: (sorted(values - approved), sorted(approved - values))
+                         for ip, (_, values) in snapshots.items()}
+        return render_template("ap_access.html", approval_diff=approval_diff, queue_paused=queue_paused, sources=ap_access.sources,
                                jobs=jobs, snapshots=snapshots, diff=diff,
                                filter_states=filter_states, filter_window=filter_window,
                                candidates=candidates, release_periods=periods, candidates_known=set(snapshots) == set(AP_MODELS),
@@ -609,9 +614,14 @@ def create_app(config, auth=None):
 
     @app.post("/ap-access/cancel")
     def ap_cancel():
+        job_id = request.form.get("job_id", type=int)
+        if "job_id" in request.form and job_id is None:
+            abort(400)
         with store.connection(write=True) as db:
-            count = db.execute("UPDATE ap_jobs SET state='cancelled',finished_at=?,detail='実行前に取消' WHERE state='queued'", (timestamp(),)).rowcount
-        flash("待機中の操作を取り消しました。" if count else "待機中の操作はありません。実行中の操作は中止できません。", "info")
+            count = db.execute("""UPDATE ap_jobs SET state='cancelled',finished_at=?,detail='実行前に取消'
+                WHERE state='queued' AND (mac IS NOT NULL OR desired IS NULL OR desired=0)
+                AND (? IS NULL OR id=?)""", (timestamp(), job_id, job_id)).rowcount
+        flash("待機中の操作を取り消しました。" if count else "取消可能な待機操作はありません。実行中・制限有効化は中止できません。", "info")
         return redirect(url_for("ap_management"), code=303)
 
     @app.post("/ap-access/confirm")
