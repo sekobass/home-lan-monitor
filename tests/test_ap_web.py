@@ -48,7 +48,7 @@ class ApWebTest(unittest.TestCase):
         return html.unescape(re.search(r'name="confirmation" value="([^"]+)"',
                                        response.get_data(as_text=True))[1])
 
-    def test_registration_one_click_and_atomic_busy_rejection(self):
+    def test_registration_one_click_fifo_and_duplicate_rejection(self):
         response = self.post("/ap-access/request", mac=MAC, name="TEST", desired="1")
         self.assertEqual(response.status_code, 303)
         self.assertEqual(self.rows("ap_requests")[0]["mac"], MAC)
@@ -57,9 +57,11 @@ class ApWebTest(unittest.TestCase):
         self.assertEqual((jobs[0]["mac"], jobs[0]["desired"], jobs[0]["state"]), (MAC, 1, "queued"))
         self.post("/ap-access/request", mac=OTHER, name="OTHER", desired="1")
         self.post("/ap-access/request", mac=MAC, name="changed", desired="1")
-        self.assertEqual(len(self.rows("ap_jobs")), 1)
-        self.assertEqual(len(self.rows("ap_requests")), 1)
+        self.assertEqual([r["mac"] for r in self.rows("ap_jobs")], [MAC, OTHER])
+        self.assertEqual(len(self.rows("ap_requests")), 2)
         self.assertEqual(self.rows("ap_requests")[0]["name"], "TEST")
+        self.post("/ap-access/cancel", job_id=str(self.rows("ap_jobs")[1]["id"]))
+        self.assertEqual([r["state"] for r in self.rows("ap_jobs")], ["queued", "cancelled"])
 
     def test_delete_preview_no_mutation_and_one_use(self):
         signed = self.preview(mac=MAC, name="TEST", desired="0")
