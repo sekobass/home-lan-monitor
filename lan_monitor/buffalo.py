@@ -27,8 +27,12 @@ CREATE TABLE IF NOT EXISTS ap_jobs (
  id INTEGER PRIMARY KEY, mac TEXT, desired INTEGER, state TEXT NOT NULL,
  created_at INTEGER NOT NULL, finished_at INTEGER, detail TEXT NOT NULL DEFAULT ''
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ap_one_active ON ap_jobs((1))
- WHERE state IN ('queued','running');
+-- Migrate the legacy one-active-job index without dropping any rows.
+DROP INDEX IF EXISTS ap_one_active;
+CREATE UNIQUE INDEX IF NOT EXISTS ap_one_running ON ap_jobs((1))
+ WHERE state='running';
+CREATE UNIQUE INDEX IF NOT EXISTS ap_one_pending_mac ON ap_jobs(mac)
+ WHERE mac IS NOT NULL AND state IN ('queued','running');
 CREATE TABLE IF NOT EXISTS ap_snapshots (
  source_ip TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, macs TEXT NOT NULL
 );
@@ -233,7 +237,7 @@ class Jobs(FilterJobs):
 
     @staticmethod
     def check_queue(db, mac):
-        if db.execute("SELECT COUNT(*) FROM ap_jobs WHERE state='queued'").fetchone()[0] >= QUEUE_LIMIT:
+        if mac is not None and db.execute("SELECT COUNT(*) FROM ap_jobs WHERE state='queued' AND mac IS NOT NULL").fetchone()[0] >= QUEUE_LIMIT:
             raise ValueError("AP待機件数の上限（50件）に達しました")
         if db.execute("SELECT 1 FROM ap_jobs WHERE state IN ('queued','running') AND mac IS NULL AND desired IS NOT NULL").fetchone():
             raise ValueError("アクセス制限変更中または待機中です")
@@ -299,6 +303,12 @@ class Jobs(FilterJobs):
         return bool(last and last["state"] == "failed")
 
     def claim(self):
+        # Idle polling must not compete for SQLite's single writer lock.
+        with self.store.connection() as db:
+            pending = db.execute("SELECT 1 FROM ap_jobs WHERE state='queued'").fetchone()
+            restore = db.execute("SELECT 1 FROM ap_filter_window WHERE id=1 AND state='active' AND deadline<=?", (int(time.time()),)).fetchone()
+            if not pending and not restore:
+                return None
         with self.store.connection(write=True) as db:
             if db.execute("SELECT 1 FROM ap_jobs WHERE state='running'").fetchone():
                 return None
