@@ -228,3 +228,13 @@ class BuffaloTest(unittest.TestCase):
         with self.store.connection() as db:
             self.assertEqual(db.execute("SELECT state FROM ap_jobs WHERE mac=?", (A,)).fetchone()[0], "failed")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM notifications WHERE kind='ap_failed'").fetchone()[0], 1)
+
+    def test_legacy_unique_index_migrates_without_losing_jobs(self):
+        with self.store.connection(write=True) as db:
+            db.execute("CREATE UNIQUE INDEX ap_one_active ON ap_jobs((1)) WHERE state IN ('queued','running')")
+        self.jobs.submit(A, "A", 1)
+        self.store.initialize()
+        self.jobs.submit(B, "B", 0)
+        self.assertEqual([row["mac"] for row in reversed(self.jobs.view()[0])], [A, B])
+        self.assertEqual(self.jobs.claim()["mac"], A)
+        self.assertIsNone(self.jobs.claim())
