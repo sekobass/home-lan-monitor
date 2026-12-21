@@ -59,7 +59,11 @@
     {% set snap = snapshots.get(source) %}
     <p><strong>{{ source }}</strong>
     {% if snap %} {{ snap[1]|length }}件 / {{ snap[0]|datetime }} JST{% else %} 未取得・確認不能{% endif %}</p>
-    {% if snap %}<details><summary>登録MAC一覧</summary><p class="mono">{{ snap[1]|sort|join(' / ') }}</p></details>{% endif %}
+    {% if snap %}<details><summary>登録MAC一覧</summary><p class="mono">{{ snap[1]|sort|join(' / ') }}</p></details>
+    {% set ad = approval_diff.get(source) %}
+    {% if ad %}<p>AP登録あり・LAN未承認（{{ ad[0]|length }}件）：{{ ad[0]|join(' / ') or 'なし' }}</p>
+    <p>LAN承認済み・AP未登録（{{ ad[1]|length }}件）：{{ ad[1]|join(' / ') or 'なし' }}</p>{% endif %}
+    {% endif %}
   {% endfor %}
   {% if diff is not none %}
     <p>AP16のみ（{{ diff[0]|length }}件）：{{ diff[0]|join(' / ') or 'なし' }}</p>
@@ -68,8 +72,10 @@
   {% endif %}
 </section>
 <section class="panel">
-  <h2>実機操作履歴（最新30件）</h2>
-  <p>設定変更ごとに35秒以上待機します。結果が不明な場合は再送せず、登録一覧を取得してください。</p>
+  <h2>実機操作履歴（待機中・実行中全件、最新30件）</h2>
+  <p>異なるMACの要求は受付順に処理します（最大50件）。変更完了から30秒の間隔を置きます。同一MACの処理中・待機中は新規要求を受け付けません。</p>
+  <p>設定変更ごとに35秒以上待機します。結果が不明な場合は再送せず、登録一覧を取得してください。制限の復旧を優先します。</p>
+  {% if queue_paused %}<p class="flash error">異常後の待機停止中。実機一覧・制限状態を取得すると、成功後に待機処理を再開します。必要に応じて先に待機操作を取り消してください。</p>{% endif %}
   <form method="post" action="{{ url_for('ap_cancel') }}">
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
     <button type="submit" class="button">待機中の操作を取消</button>
@@ -77,7 +83,12 @@
   {% for job in jobs %}
     <div><strong>#{{ job.id }} {{ {'queued':'待機中','running':'実行中','done':'確認完了','failed':'要確認','cancelled':'取消'}.get(job.state,job.state) }}</strong>
       <span class="sub">{{ job.created_at|datetime }} JST</span>
-      <p>{{ job.mac or ('一覧取得' if job.desired is none else ('制限有効化' if job.desired else '制限解除')) }} {{ ('登録' if job.desired else '削除') if job.mac else '' }} {{ job.detail }}</p>
+      <p>{{ job.mac or ('一覧取得' if job.desired is none else ('制限有効化' if job.desired == 1 else '制限解除')) }} {{ ('登録' if job.desired == 1 else '削除') if job.mac else '' }} {{ job.detail }}</p>
+      {% if job.state == 'queued' and (job.mac or job.desired is none) %}
+      <form method="post" action="{{ url_for('ap_cancel') }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <button name="job_id" value="{{ job.id }}" type="submit" class="button">#{{ job.id }} を取消</button>
+      </form>{% endif %}
     </div>
   {% else %}<p>操作履歴はありません。</p>{% endfor %}
 </section>
