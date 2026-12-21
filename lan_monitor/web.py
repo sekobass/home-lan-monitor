@@ -619,9 +619,9 @@ def create_app(config, auth=None):
             abort(400)
         with store.connection(write=True) as db:
             count = db.execute("""UPDATE ap_jobs SET state='cancelled',finished_at=?,detail='実行前に取消'
-                WHERE state='queued' AND (mac IS NOT NULL OR desired IS NULL)
+                WHERE state='queued' AND (mac IS NOT NULL OR desired IS NULL OR desired=0)
                 AND (? IS NULL OR id=?)""", (timestamp(), job_id, job_id)).rowcount
-        flash("待機中の操作を取り消しました。" if count else "取消可能な待機操作はありません。実行中・制限変更は中止できません。", "info")
+        flash("待機中の操作を取り消しました。" if count else "取消可能な待機操作はありません。実行中・制限有効化は中止できません。", "info")
         return redirect(url_for("ap_management"), code=303)
 
     @app.post("/ap-access/confirm")
