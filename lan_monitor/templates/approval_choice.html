@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}機器承認の確認 | 自宅LAN監視{% endblock %}
+{% block content %}
+<section class="panel form-panel narrow" aria-labelledby="approval-title">
+  <h1 id="approval-title">機器承認の確認</h1>
+  <dl class="acquired-grid">
+    <div><dt>機器名</dt><dd>{{ name }}</dd></div>
+    <div><dt>MACアドレス</dt><dd class="mono">{{ mac }}</dd></div>
+  </dl>
+  <p>LAN台帳の承認だけを行うか、両APへのMAC登録も同時に申請するか選択してください。</p>
+  <form method="post" action="{{ url_for('change_approval', mac=mac, action='approve', **filters) }}" class="actions">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <button class="button" type="submit">承認のみ</button>
+    {% if ap_supported %}
+    <button class="button primary" type="submit" formaction="{{ url_for('change_approval', mac=mac, action='approve_ap', **filters) }}">承認＋両AP登録</button>
+    {% endif %}
+    <a class="button" href="{{ back_url }}">キャンセル</a>
+  </form>
+  {% if ap_supported %}
+  <p class="sub">AP登録は待機列で実行されます。実機の完了はAP接続管理で確認してください。申請を受け付けられない場合は承認も行いません。</p>
+  {% endif %}
+</section>
+{% endblock %}

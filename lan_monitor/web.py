@@ -319,6 +319,7 @@ def create_app(config, auth=None):
             investigations=investigations, investigation_counts=Counter(item["outcome"] for item in investigations.values()),
             enhanced_discovery=config.enhanced_discovery, investigation_labels=STATE_LABELS, investigation_help=STATE_HELP,
             details=details, ap_last=ap_access.latest(now),
+            ap_approval_supported=set(config.ap_sources) == set(AP_MODELS),
             protocol_labels=PROTOCOL_LABELS, protocol_states=PROTOCOL_STATES, source_labels=SOURCE_LABELS,
             port_labels=PORT_LABELS,
         )
@@ -701,9 +702,25 @@ def create_app(config, auth=None):
             protocol_labels=PROTOCOL_LABELS, protocol_states=PROTOCOL_STATES,
         ), status
 
+    def approval_with_ap(macs):
+        if set(config.ap_sources) != set(AP_MODELS):
+            raise ValueError("両APへの自動登録は利用できません")
+        names = {mac: ap_name(mac) for mac in dict.fromkeys(macs) if store.device(mac) is not None}
+        found, changed = ap_jobs.approve_and_register(names, timestamp())
+        flash(f"{found} 台のうち {changed} 台を承認し、両APへの登録を待機列に追加しました。"
+              "実機の登録完了はAP接続管理で確認してください。" if changed else
+              "新たに承認・登録する機器はありません。", "success" if changed else "info")
+        return found
+
     @app.post("/devices/approval")
     def bulk_approval():
         action = request.form.get("action")
+        if action == "approve_ap":
+            try:
+                approval_with_ap(request.form.getlist("mac")[:4096])
+            except ValueError as exc:
+                flash(f"承認・AP登録を中止しました（変更なし）：{exc}", "error")
+            return redirect(dashboard_return_url("devices"), code=303)
         if action not in {"approve", "revoke"}:
             abort(400)
         found, changed = store.approve_devices(request.form.getlist("mac")[:4096], action == "approve", timestamp())
@@ -753,6 +770,24 @@ def create_app(config, auth=None):
 
     @app.post("/devices/<mac>/<action>")
     def change_approval(mac, action):
+        if action == "approve_choice":
+            row = store.device(mac)
+            if row is None:
+                abort(404)
+            if row["approved"]:
+                flash("この機器はすでに承認済みです。", "info")
+                return redirect(dashboard_return_url("devices"), code=303)
+            return render_template("approval_choice.html", mac=mac, name=ap_name(mac),
+                                   filters=device_filters(request.args), back_url=dashboard_return_url("devices"),
+                                   ap_supported=set(config.ap_sources) == set(AP_MODELS))
+        if action == "approve_ap":
+            if store.device(mac) is None:
+                abort(404)
+            try:
+                approval_with_ap([mac])
+            except ValueError as exc:
+                flash(f"承認・AP登録を中止しました（変更なし）：{exc}", "error")
+            return redirect(dashboard_return_url("devices"), code=303)
         if action not in {"approve", "revoke"} or not store.approval(mac, action == "approve", timestamp()):
             abort(404)
         flash("機器を承認しました。" if action == "approve" else "機器の承認を解除しました。", "success")

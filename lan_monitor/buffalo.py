@@ -266,6 +266,28 @@ class Jobs(FilterJobs):
             db.execute("INSERT INTO ap_jobs(mac,desired,state,created_at) VALUES(?,?,'queued',?)",
                        (mac, desired, int(time.time())))
 
+    def approve_and_register(self, names, now):
+        """Approve new LAN devices and queue AP registration in one transaction.
+
+        Any rejected AP request rolls back the entire approval batch.
+        Actual AP changes are performed asynchronously by the existing worker.
+        """
+        from .ap_access import ApAccess
+        if set(self.sources) != set(AP_MODELS):
+            raise ValueError("自動操作は検証済みの2台に限定しています")
+
+        def queue(db, mac):
+            if normalize_mac(mac) != mac:
+                raise ValueError("MACアドレスが無効です")
+            if self.paused(db):
+                raise ValueError("AP処理が異常停止中です。一覧取得で状態を確認してください")
+            self.check_queue(db, mac)
+            ApAccess.save_request(db, mac, names[mac], 1, now)
+            db.execute("INSERT INTO ap_jobs(mac,desired,state,created_at) VALUES(?,1,'queued',?)",
+                       (mac, now))
+
+        return self.store.approve_devices(names, True, now, on_approve=queue)
+
     def submit(self, mac, name, desired, expected_job_id=None):
         """Persist the request and queue exactly one job atomically."""
         from .ap_access import ApAccess

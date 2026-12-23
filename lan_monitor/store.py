@@ -763,7 +763,7 @@ class Store:
     def approval(self, mac, approved, now):
         return bool(self.approve_devices([mac], approved, now)[0])
 
-    def approve_devices(self, macs, approved, now):
+    def approve_devices(self, macs, approved, now, on_approve=None):
         found = changed = 0
         with self.connection(write=True) as db:
             for mac in dict.fromkeys(macs):
@@ -773,6 +773,8 @@ class Store:
                 found += 1
                 if bool(row["approved"]) == approved:
                     continue
+                if approved and on_approve is not None:
+                    on_approve(db, mac)
                 db.execute(
                     "UPDATE devices SET approved = ?, notify_on_return = ? WHERE mac = ?",
                     (int(approved), int(not approved), mac),
