@@ -116,7 +116,13 @@
     <form id="bulk-devices" method="post" class="actions" action="{{ url_for('bulk_approval', **filters) }}">
       <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
       <button type="submit" name="action" value="approve" class="button primary" data-bulk-action disabled>一括承認</button>
+      {% if ap_approval_supported %}
+      <button type="submit" name="action" value="approve_ap" class="button" data-bulk-action disabled>一括承認＋両AP登録</button>
+      {% endif %}
       <button type="submit" name="action" value="revoke" class="button danger" data-bulk-action disabled>一括承認解除</button>
+      {% if ap_approval_supported %}
+      <button type="submit" name="action" value="revoke_ap" class="button danger" data-bulk-action disabled>一括承認解除＋両AP削除</button>
+      {% endif %}
       <button type="submit" name="delete_preview" value="delete" formaction="{{ url_for('delete_devices', **filters) }}" class="button danger" data-bulk-action disabled>一括削除</button>
       {% if enhanced_discovery %}
       <button type="submit" name="scope" value="selected" formaction="{{ url_for('request_investigation', **filters) }}" class="button" data-bulk-action disabled>選択した機器を調査</button>
@@ -171,7 +177,7 @@
               <button type="button" class="button accordion-toggle" aria-expanded="false" aria-controls="device-details-{{ row.mac }}" aria-label="{{ values.name }}の詳細を展開" data-name="{{ values.name }}"><span aria-hidden="true">▸</span></button>
               <input type="checkbox" name="mac" value="{{ row.mac }}" form="bulk-devices" data-device-select aria-label="{{ values.name }}（{{ row.mac }}）を選択">
               <a class="button" href="{{ url_for('edit', mac=row.mac, **filters) }}">編集</a>
-              <form method="post" action="{{ url_for('change_approval', mac=row.mac, action='revoke' if row.approved else 'approve', **filters) }}" data-confirm="{{ 'この機器の承認を解除しますか？' if row.approved else 'この機器を承認しますか？' }}">
+              <form method="post" action="{{ url_for('change_approval', mac=row.mac, action=('revoke_choice' if row.approved else 'approve_choice') if ap_approval_supported else ('revoke' if row.approved else 'approve'), **filters) }}"{% if not ap_approval_supported %} data-confirm="{{ 'この機器の承認を解除しますか？' if row.approved else 'この機器を承認しますか？' }}"{% endif %}>
                 <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
                 <button class="button {{ 'danger' if row.approved else 'primary' }}" type="submit">{{ '承認解除' if row.approved else '承認する' }}</button>
               </form>

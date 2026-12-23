@@ -6,14 +6,18 @@ document.addEventListener("submit", (event) => {
   const form = event.target;
   let message = form.dataset.confirm;
   if (form.id === "bulk-devices" && event.submitter?.name === "action") {
-    const approving = event.submitter.value === "approve";
+    const withAP = event.submitter.value === "approve_ap";
+    const approving = event.submitter.value === "approve" || withAP;
     const targets = [...document.querySelectorAll("[data-device-select]:checked")]
       .filter((input) => input.closest(".device").dataset.approved === (approving ? "0" : "1"));
     if (!targets.length) {
       event.preventDefault();
       return;
     }
-    message = approving ? `${targets.length} 台を一括承認しますか？` : `${targets.length} 台の承認を一括解除しますか？`;
+    if (event.submitter.value !== "revoke_ap") {
+      message = withAP ? `${targets.length} 台を一括承認し、両APへのMAC登録を申請しますか？` :
+        approving ? `${targets.length} 台を一括承認しますか？` : `${targets.length} 台の承認を一括解除しますか？`;
+    }
   }
   if (message) {
     confirmingApproval = true;
@@ -179,8 +183,8 @@ function configureDashboard(table, refresh) {
     document.querySelector("[data-selection-count]").textContent = `${selected.length} 台選択`;
     for (const button of document.querySelectorAll("[data-bulk-action]")) {
       button.disabled = !selected.some((row) => {
-        if (button.value === "approve") return row.dataset.approved === "0";
-        if (button.value === "revoke") return row.dataset.approved === "1";
+        if (button.value === "approve" || button.value === "approve_ap") return row.dataset.approved === "0";
+        if (button.value === "revoke" || button.value === "revoke_ap") return row.dataset.approved === "1";
         if (button.value === "delete") return row.dataset.deletable === "1";
         return row.dataset.investigable === "1";
       });
