@@ -103,6 +103,63 @@ class ApWebTest(unittest.TestCase):
         self.assertFalse(self.store.device(MAC)["approved"])
         self.assertEqual(self.rows("ap_jobs"), [])
 
+    def revoke_preview(self, macs):
+        response = self.post("/devices/approval", mac=macs, action="revoke_ap")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("承認解除・AP登録削除の確認", response.get_data(as_text=True))
+        return html.unescape(re.search(r'name="confirmation" value="([^"]+)"',
+                                       response.get_data(as_text=True))[1])
+
+    def test_revoke_choice_and_confirmed_ap_removal(self):
+        self.seed_approval_devices()
+        self.post(f"/devices/{MAC}/approve")
+        response = self.post(f"/devices/{MAC}/revoke_choice")
+        self.assertIn("承認解除のみ", response.get_data(as_text=True))
+        self.assertIn("承認解除＋両AP登録削除", response.get_data(as_text=True))
+        signed = self.revoke_preview([MAC])
+        self.assertTrue(self.store.device(MAC)["approved"])
+        self.assertEqual(self.rows("ap_jobs"), [])
+        self.post("/devices/approval", action="revoke_ap_confirm", confirmation=signed + "x")
+        self.assertTrue(self.store.device(MAC)["approved"])
+        for _ in range(2):
+            self.post("/devices/approval", action="revoke_ap_confirm", confirmation=signed)
+        self.assertFalse(self.store.device(MAC)["approved"])
+        self.assertEqual([(j["mac"], j["desired"], j["state"]) for j in self.rows("ap_jobs")],
+                         [(MAC, 0, "queued")])
+
+    def test_bulk_revoke_with_ap_is_atomic_on_stale_confirmation(self):
+        self.seed_approval_devices()
+        self.post("/devices/approval", mac=[MAC, OTHER], action="approve")
+        signed = self.revoke_preview([MAC, OTHER])
+        self.post("/ap-access/request", mac=OTHER, name="existing", desired="1")
+        self.post("/ap-access/cancel")
+        self.post("/devices/approval", action="revoke_ap_confirm", confirmation=signed)
+        self.assertTrue(self.store.device(MAC)["approved"])
+        self.assertTrue(self.store.device(OTHER)["approved"])
+        self.assertEqual(len(self.rows("ap_jobs")), 1)
+        signed = self.revoke_preview([MAC, OTHER])
+        self.post("/devices/approval", action="revoke_ap_confirm", confirmation=signed)
+        self.assertFalse(self.store.device(MAC)["approved"])
+        self.assertFalse(self.store.device(OTHER)["approved"])
+        self.assertEqual({j["mac"] for j in self.rows("ap_jobs") if j["desired"] == 0}, {MAC, OTHER})
+
+    def test_protected_device_cannot_be_revoked_with_ap_removal(self):
+        from lan_monitor.buffalo import PROTECTED
+        from lan_monitor.store import timestamp
+        from .test_monitor import observed
+        protected = sorted(PROTECTED)[0]
+        now = timestamp()
+        self.store.begin_monitor(now, True)
+        self.store.complete_scan(observed(protected), now, True)
+        self.store.approval(protected, True, now)
+        response = self.post("/devices/approval", mac=protected, action="revoke_ap")
+        self.assertEqual(response.status_code, 303)
+        self.assertTrue(self.store.device(protected)["approved"])
+        self.assertEqual(self.rows("ap_jobs"), [])
+        with self.assertRaises(ValueError):
+            Jobs(self.store, tuple(AP_MODELS)).revoke_and_remove({protected: "管理機器"}, {protected: (now, 0)}, now)
+        self.assertTrue(self.store.device(protected)["approved"])
+
     def test_registration_one_click_fifo_and_duplicate_rejection(self):
         response = self.post("/ap-access/request", mac=MAC, name="TEST", desired="1")
         self.assertEqual(response.status_code, 303)

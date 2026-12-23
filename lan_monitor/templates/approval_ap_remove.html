@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}承認解除・AP登録削除の確認 | 自宅LAN監視{% endblock %}
+{% block content %}
+<section class="panel form-panel narrow" aria-labelledby="remove-title">
+  <h1 id="remove-title">承認解除・AP登録削除の確認</h1>
+  <p>以下の {{ devices|length }} 台を未承認に変更し、両APのMAC登録削除を申請します。対象機器のWi-Fi通信が切断される可能性があります。</p>
+  <ul>
+  {% for device in devices %}
+    <li>{{ device.name }} <span class="mono">{{ device.mac }}</span></li>
+  {% endfor %}
+  </ul>
+  <form method="post" action="{{ url_for('bulk_approval', **filters) }}" class="actions">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="confirmation" value="{{ confirmation }}">
+    <button class="button danger" type="submit" name="action" value="revoke_ap_confirm">承認解除・AP削除を確定</button>
+    <a class="button" href="{{ back_url }}">キャンセル</a>
+  </form>
+  <p class="sub">確認は5分間有効です。実機の処理結果はAP接続管理で確認してください。</p>
+</section>
+{% endblock %}

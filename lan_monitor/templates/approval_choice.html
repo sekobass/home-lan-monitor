@@ -1,23 +1,30 @@
 {% extends "base.html" %}
-{% block title %}機器承認の確認 | 自宅LAN監視{% endblock %}
+{% set label = '承認解除' if revoking else '承認' %}
+{% block title %}機器{{ label }}の確認 | 自宅LAN監視{% endblock %}
 {% block content %}
 <section class="panel form-panel narrow" aria-labelledby="approval-title">
-  <h1 id="approval-title">機器承認の確認</h1>
+  <h1 id="approval-title">機器{{ label }}の確認</h1>
   <dl class="acquired-grid">
     <div><dt>機器名</dt><dd>{{ name }}</dd></div>
     <div><dt>MACアドレス</dt><dd class="mono">{{ mac }}</dd></div>
   </dl>
-  <p>LAN台帳の承認だけを行うか、両APへのMAC登録も同時に申請するか選択してください。</p>
-  <form method="post" action="{{ url_for('change_approval', mac=mac, action='approve', **filters) }}" class="actions">
+  <p>LAN台帳の{{ label }}だけを行うか、両APのMAC{{ '登録削除' if revoking else '登録' }}も同時に申請するか選択してください。</p>
+  <form method="post" action="{{ url_for('change_approval', mac=mac, action='revoke' if revoking else 'approve', **filters) }}" class="actions">
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-    <button class="button" type="submit">承認のみ</button>
+    <input type="hidden" name="mac" value="{{ mac }}">
+    <button class="button" type="submit">{{ label }}のみ</button>
     {% if ap_supported %}
-    <button class="button primary" type="submit" formaction="{{ url_for('change_approval', mac=mac, action='approve_ap', **filters) }}">承認＋両AP登録</button>
+      {% if revoking %}
+      <button class="button danger" type="submit" name="action" value="revoke_ap" formaction="{{ url_for('bulk_approval', **filters) }}"{% if protected %} disabled{% endif %}>承認解除＋両AP登録削除</button>
+      {% else %}
+      <button class="button primary" type="submit" formaction="{{ url_for('change_approval', mac=mac, action='approve_ap', **filters) }}">承認＋両AP登録</button>
+      {% endif %}
     {% endif %}
     <a class="button" href="{{ back_url }}">キャンセル</a>
   </form>
+  {% if revoking and protected %}<p class="sub">管理機器のAP登録削除は禁止されています。</p>{% endif %}
   {% if ap_supported %}
-  <p class="sub">AP登録は待機列で実行されます。実機の完了はAP接続管理で確認してください。申請を受け付けられない場合は承認も行いません。</p>
+  <p class="sub">AP操作は待機列で実行されます。実機の完了はAP接続管理で確認してください。申請を受け付けられない場合はLAN台帳も変更しません。</p>
   {% endif %}
 </section>
 {% endblock %}

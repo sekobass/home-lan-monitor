@@ -14,8 +14,10 @@ document.addEventListener("submit", (event) => {
       event.preventDefault();
       return;
     }
-    message = withAP ? `${targets.length} 台を一括承認し、両APへのMAC登録を申請しますか？` :
-      approving ? `${targets.length} 台を一括承認しますか？` : `${targets.length} 台の承認を一括解除しますか？`;
+    if (event.submitter.value !== "revoke_ap") {
+      message = withAP ? `${targets.length} 台を一括承認し、両APへのMAC登録を申請しますか？` :
+        approving ? `${targets.length} 台を一括承認しますか？` : `${targets.length} 台の承認を一括解除しますか？`;
+    }
   }
   if (message) {
     confirmingApproval = true;
@@ -182,7 +184,7 @@ function configureDashboard(table, refresh) {
     for (const button of document.querySelectorAll("[data-bulk-action]")) {
       button.disabled = !selected.some((row) => {
         if (button.value === "approve" || button.value === "approve_ap") return row.dataset.approved === "0";
-        if (button.value === "revoke") return row.dataset.approved === "1";
+        if (button.value === "revoke" || button.value === "revoke_ap") return row.dataset.approved === "1";
         if (button.value === "delete") return row.dataset.deletable === "1";
         return row.dataset.investigable === "1";
       });

@@ -712,9 +712,59 @@ def create_app(config, auth=None):
               "新たに承認・登録する機器はありません。", "success" if changed else "info")
         return found
 
+    def revoke_ap_preview(macs):
+        if set(config.ap_sources) != set(AP_MODELS):
+            raise ValueError("両APへの自動操作は利用できません")
+        selected = set(macs)
+        if not selected or len(selected) > 50:
+            raise ValueError("解除・AP削除対象を1〜50台選択してください")
+        _, rows = store.dashboard()
+        rows = [row for row in rows if row["mac"] in selected and row["approved"]]
+        if not rows:
+            raise ValueError("承認済みの対象機器がありません")
+        if any(row["mac"] in PROTECTED for row in rows):
+            raise ValueError("管理機器が含まれるためAP登録を削除できません")
+        devices = []
+        for row in rows:
+            mac = row["mac"]
+            with store.connection() as db:
+                last = db.execute("SELECT COALESCE(MAX(id),0) FROM ap_jobs WHERE mac=?", (mac,)).fetchone()[0]
+            devices.append({"mac": mac, "name": ap_name(mac), "first": row["first_seen"], "last": last})
+        signer = URLSafeTimedSerializer(app.secret_key, salt="approval-ap-removal-v1")
+        signed = signer.dumps({"csrf": session["_csrf"], "devices": devices})
+        return render_template("approval_ap_remove.html", devices=devices, confirmation=signed,
+                               filters=device_filters(request.args), back_url=dashboard_return_url("devices"))
+
     @app.post("/devices/approval")
     def bulk_approval():
         action = request.form.get("action")
+        if action == "revoke_ap":
+            try:
+                return revoke_ap_preview(request.form.getlist("mac"))
+            except ValueError as exc:
+                flash(str(exc), "error")
+            return redirect(dashboard_return_url("devices"), code=303)
+        if action == "revoke_ap_confirm":
+            signer = URLSafeTimedSerializer(app.secret_key, salt="approval-ap-removal-v1")
+            try:
+                payload = signer.loads(request.form.get("confirmation", ""), max_age=300)
+            except BadSignature:
+                flash("削除確認が無効または期限切れです。選択し直してください。", "error")
+                return redirect(dashboard_return_url("devices"), code=303)
+            if payload["csrf"] != session["_csrf"]:
+                abort(400)
+            devices = payload["devices"]
+            names = {d["mac"]: d["name"] for d in devices}
+            expected = {d["mac"]: (d["first"], d["last"]) for d in devices}
+            try:
+                found, changed = ap_jobs.revoke_and_remove(names, expected, timestamp())
+            except ValueError as exc:
+                flash(f"承認解除・AP削除を中止しました（変更なし）：{exc}", "error")
+            else:
+                flash(f"{changed} 台の承認を解除し、両APからの削除を待機列に追加しました。"
+                      "実機の完了はAP接続管理で確認してください。" if changed else
+                      "新たに解除・削除する機器はありません。", "success" if changed else "info")
+            return redirect(dashboard_return_url("devices"), code=303)
         if action == "approve_ap":
             try:
                 approval_with_ap(request.form.getlist("mac")[:4096])
@@ -770,15 +820,17 @@ def create_app(config, auth=None):
 
     @app.post("/devices/<mac>/<action>")
     def change_approval(mac, action):
-        if action == "approve_choice":
+        if action in {"approve_choice", "revoke_choice"}:
             row = store.device(mac)
             if row is None:
                 abort(404)
-            if row["approved"]:
-                flash("この機器はすでに承認済みです。", "info")
+            revoking = action == "revoke_choice"
+            if bool(row["approved"]) != revoking:
+                flash("機器の承認状態が変わりました。選択し直してください。", "info")
                 return redirect(dashboard_return_url("devices"), code=303)
-            return render_template("approval_choice.html", mac=mac, name=ap_name(mac),
+            return render_template("approval_choice.html", mac=mac, name=ap_name(mac), revoking=revoking,
                                    filters=device_filters(request.args), back_url=dashboard_return_url("devices"),
+                                   protected=mac in PROTECTED,
                                    ap_supported=set(config.ap_sources) == set(AP_MODELS))
         if action == "approve_ap":
             if store.device(mac) is None:
