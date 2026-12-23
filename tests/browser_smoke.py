@@ -240,7 +240,7 @@ def check_page(browser, options, base_url, profile, screenshots, store):
         offline.get_by_role("checkbox").check()
         identified.get_by_role("checkbox").check()
         page.once("dialog", lambda dialog: confirm(dialog, accept=True))
-        page.get_by_role("button", name="一括承認解除").click()
+        page.get_by_role("button", name="一括承認解除", exact=True).click()
         expect(offline.get_by_text("未確認", exact=True)).to_be_visible()
         assert dialogs == ["2 台を一括承認しますか？", "2 台を一括承認しますか？", "2 台の承認を一括解除しますか？"]
 
